@@ -25,7 +25,11 @@ export interface DropOffSurveyProps {
 }
 
 type Screen = 'reason' | 'follow' | 'thanks';
-/** Where the one answer this card sends is: not sent yet, on the wire, not confirmed (it may have been stored), or definitely refused (nothing was stored). */
+/**
+ * Where the one answer this card sends is: not sent yet, on the wire, not confirmed (it may have been stored), or definitely refused (nothing was stored). A refusal proves only
+ * that the request it answered was refused, so `rejected` is only ever the state of an answer whose every try so far was refused; once any try could not be confirmed, a later
+ * refusal leaves the answer `unconfirmed`.
+ */
 type Phase = 'idle' | 'sending' | 'unconfirmed' | 'rejected';
 
 /**
@@ -34,7 +38,9 @@ type Phase = 'idle' | 'sending' | 'unconfirmed' | 'rejected';
  *
  * One answer has one identity and one payload. The `submission_id` and the row are made when the person sends (or makes a one-tap answer) and are never rebuilt: from then on
  * the choices and the contact box are read-only, "Try again" resends exactly that row, and only a response with no error counts as stored. A timeout, a network error or a 5xx
- * is unconfirmed ("We couldn't confirm this was saved."); a definite refusal means nothing was stored. A write never holds the person: Skip, Close and navigation stay available
+ * is unconfirmed ("We couldn't confirm this was saved."); a definite refusal of every try means nothing was stored, but a refusal of a retry says nothing about an earlier try that
+ * could not be confirmed, so that doubt stays until an exact acknowledgement. The row names the person who answered (`user_id`), so a request signed by another session is refused
+ * by the table. A write never holds the person: Skip, Close and navigation stay available
  * throughout and a pending write finishes in the background. The card belongs to the account it was opened for; a parent keys it by user id, and a late result from an old
  * owner can neither change what a new owner sees nor write under the new account.
  */
@@ -45,13 +51,15 @@ export default function DropOffSurvey({ context, variant, userId, step = null, o
   const [family, setFamily] = useState<JobFamily | null>(null);
   const [contact, setContact] = useState(false);
   const [phase, setPhase] = useState<Phase>('idle');
+  /** The latest try was refused although an earlier try of this answer could not be confirmed: the doubt stays, and the line says why. */
+  const [refusedAfterDoubt, setRefusedAfterDoubt] = useState(false);
   const [revealed, setRevealed] = useState(!compact);
   const owner = useRef(userId), opener = useRef<HTMLElement | null>(null), sheet = useRef<HTMLDivElement>(null), card = useRef<HTMLElement>(null);
   // Where focus was when the survey opened, so a dialog can give it back (Radix only returns focus to a trigger, and this one has none).
   useLayoutEffect(() => { opener.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null; }, []);
   const finished = useRef(false), mounted = useRef(true), heading = useRef<HTMLHeadingElement>(null), thanks = useRef<HTMLParagraphElement>(null), moved = useRef(false);
   // The one answer this card sends, frozen with its identity when the person sends it; whether a request for it is on the wire right now; whether it was ever tried.
-  const frozen = useRef<{ row: FeedbackRow } | null>(null), live = useRef(false), attempted = useRef(false);
+  const frozen = useRef<{ row: FeedbackRow } | null>(null), live = useRef(false), attempted = useRef(false), doubt = useRef(false);
   const ids = useId();
   const titleId = `${ids}-title`;
   const title = context === 'onboarding_idle' && screen === 'reason' ? IDLE_TITLE : QUESTION;
@@ -83,7 +91,7 @@ export default function DropOffSurvey({ context, variant, userId, step = null, o
   /** Makes the one identity and the one payload of this answer, the moment the person sends it, and sends it. Called once: the answer is never rebuilt. */
   function sendAnswer(choice: FeedbackReason, extras: { band?: PriceBand | null; family?: JobFamily | null; contact?: boolean } = {}) {
     if (!samePerson || frozen.current) return;
-    frozen.current = { row: buildFeedbackRow({ context, step, outcome: 'submitted', reason: choice, priceBand: extras.band, jobFamily: extras.family, contactOk: extras.contact }, newSubmissionId()) };
+    frozen.current = { row: buildFeedbackRow({ userId, context, step, outcome: 'submitted', reason: choice, priceBand: extras.band, jobFamily: extras.family, contactOk: extras.contact }, newSubmissionId()) };
     attempted.current = true;
     transmit();
   }
@@ -91,29 +99,35 @@ export default function DropOffSurvey({ context, variant, userId, step = null, o
   function transmit() {
     const answer = frozen.current;
     if (!answer || live.current) return;
-    live.current = true; setPhase('sending');
-    void sendFeedbackRow(answer.row, { userId }).then(result => {
+    live.current = true; setPhase('sending'); setRefusedAfterDoubt(false);
+    void sendFeedbackRow(answer.row).then(result => {
       live.current = false;
+      if (result === 'unconfirmed') doubt.current = true;
       if (result === 'stored') markSubmitted(userId, context);
       if (!mounted.current || finished.current) return;
-      if (result === 'stored') { setPhase('idle'); setScreen('thanks'); } else setPhase(result);
+      if (result === 'stored') { setPhase('idle'); setScreen('thanks'); return; }
+      // A refusal proves only that this request was refused. If an earlier try of the answer could not be confirmed, it may have been stored: the doubt stays.
+      const kept = result === 'rejected' && doubt.current;
+      setRefusedAfterDoubt(kept); setPhase(kept ? 'unconfirmed' : result);
     });
   }
   /** Close, Esc, a tap outside, or Skip on the first screen: before any answer it is a dismissal; once an answer has been sent (or tried) it only closes. */
   function dismiss() {
     if (finished.current) return;
-    if (!attempted.current && samePerson) { markDismissed(userId, context); void sendFeedback({ context, step, outcome: 'dismissed' }, { userId }); }
+    if (!attempted.current && samePerson) { markDismissed(userId, context); void sendFeedback({ userId, context, step, outcome: 'dismissed' }); }
     finish('dismissed');
   }
   function choose(code: FeedbackReason) {
     setReason(code);
     if (followUpFor(code).kind === 'none') sendAnswer(code); else setScreen('follow');
   }
-  /** Skip on the second screen: the reason is sent alone, in the background, and the card closes at once; if an answer was already sent (or tried) it just closes. */
+  /**
+   * Skip on the second screen: the reason is sent alone, in the background, and the card closes at once; if an answer was already sent (or tried) it just closes, with no
+   * further write. On the page, Skip before any send still sends the reason alone and stays for its thank-you; once an answer was tried it leaves the question.
+   */
   function skipFollow() {
     if (finished.current || !reason) return;
-    if (variant === 'page') { if (!attempted.current) sendAnswer(reason); return; }
-    if (!attempted.current) sendAnswer(reason);
+    if (!attempted.current) { sendAnswer(reason); if (variant === 'page') return; }
     finish(phase === 'unconfirmed' || phase === 'rejected' ? 'dismissed' : 'submitted');
   }
   function closeRequested() { if (screen === 'thanks') finish('submitted'); else dismiss(); }
@@ -126,8 +140,8 @@ export default function DropOffSurvey({ context, variant, userId, step = null, o
     : JOB_FAMILIES.map(item => ({ code: item.code as string, label: item.label, on: family === item.code, toggle: () => setFamily(value => value === item.code ? null : item.code) }))) : [];
   const statusLine = <>
     {phase === 'sending' && <p className="ds-status" role="status">Sending…</p>}
-    {phase === 'unconfirmed' && <p className="ds-error" role="alert">We couldn't confirm this was saved. It may have gone through. Try again sends the same answer.</p>}
-    {phase === 'rejected' && <p className="ds-error" role="alert">That was not saved. It was refused, so nothing was stored. You can close this.</p>}
+    {phase === 'unconfirmed' && <p className="ds-error" role="alert">We couldn't confirm this was saved. {refusedAfterDoubt ? 'The last try was refused, so we still cannot tell whether the first one went through.' : 'It may have gone through.'} Try again sends the same answer.</p>}
+    {phase === 'rejected' && <p className="ds-error" role="alert">That was not saved. It was refused, so nothing was stored. {variant === 'page' ? 'You can skip this.' : 'You can close this.'}</p>}
   </>;
   const content: ReactNode = <>
     {screen === 'reason' && !revealed && <div className="ds-actions ds-actions--first">
@@ -138,7 +152,7 @@ export default function DropOffSurvey({ context, variant, userId, step = null, o
       {statusLine}
       {phase === 'unconfirmed' && <div className="ds-actions ds-actions--first"><button type="button" className="ds-primary" onClick={transmit}>Try again</button></div>}
       {reasonOptions(context).map(option => <button key={option.code} type="button" className="ds-option" disabled={locked} aria-pressed={locked ? reason === option.code : undefined} onClick={() => choose(option.code)}>{option.label}</button>)}
-      {variant !== 'page' && <div className="ds-actions"><button type="button" className="ds-secondary" onClick={dismiss}>{skipLabel}</button></div>}
+      {(variant !== 'page' || locked) && <div className="ds-actions"><button type="button" className="ds-secondary" onClick={dismiss}>{skipLabel}</button></div>}
     </div>}
     {screen === 'follow' && reason && follow && <form className="ds-follow" onSubmit={event => { event.preventDefault(); if (!frozen.current) sendAnswer(reason, { band, family, contact }); else if (phase === 'unconfirmed') transmit(); }}>
       <p className="ds-picked">{reasonLabel(reason, context)}</p>

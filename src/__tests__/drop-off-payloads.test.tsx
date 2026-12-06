@@ -105,7 +105,8 @@ describe('no advertising measurement follows an answer', () => {
     expect(mocks.invoke).not.toHaveBeenCalled();
     expect(mocks.insert.mock.calls.length).toBeGreaterThan(0);
     for (const [row] of mocks.insert.mock.calls) {
-      expect(Object.keys(row as object).sort()).toEqual(['app_version', 'contact_ok', 'context', 'job_family', 'outcome', 'price_band', 'reason', 'session_id', 'step', 'submission_id']);
+      expect(Object.keys(row as object).sort()).toEqual(['app_version', 'contact_ok', 'context', 'job_family', 'outcome', 'price_band', 'reason', 'session_id', 'step', 'submission_id', 'user_id']);
+      expect((row as { user_id: string }).user_id).toBe(OWNER);   // the row names the one person who answered, and nothing else about them
       expect(JSON.stringify(row)).not.toMatch(/@|\bhttps?:|fbclid|utm_|email|name/i);
     }
   });

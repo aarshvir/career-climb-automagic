@@ -82,7 +82,8 @@ describe('screen 2: fixed choices only', () => {
     expect(stored()).toHaveLength(1);
     expect(last()).toMatchObject({ context: 'onboarding_leave', step: 'roles', outcome: 'submitted', reason: 'no_fit_jobs', price_band: null, job_family: null, contact_ok: false, app_version: null, session_id: null });
     expect(last().submission_id).toMatch(/^[0-9a-f-]{36}$/);
-    expect(Object.keys(last()).sort()).toEqual(['app_version', 'contact_ok', 'context', 'job_family', 'outcome', 'price_band', 'reason', 'session_id', 'step', 'submission_id']);
+    expect(Object.keys(last()).sort()).toEqual(['app_version', 'contact_ok', 'context', 'job_family', 'outcome', 'price_band', 'reason', 'session_id', 'step', 'submission_id', 'user_id']);
+    expect(last().user_id).toBe('owner-a');
     expect(onFinish).not.toHaveBeenCalled();
     choose('Done');
     expect(onFinish).toHaveBeenCalledExactlyOnceWith('submitted');

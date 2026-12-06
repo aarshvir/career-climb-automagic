@@ -14,6 +14,9 @@ import { CONTEXT_REASONS, FEEDBACK_CONTEXTS, FEEDBACK_OUTCOMES, FEEDBACK_REASONS
  * requests queued back to back; the advisory lock is checked to be in the function but its blocking behaviour is not exercised), Supabase's PostgREST layer and its
  * JWT-to-role handling (the JWT claim and the roles are simulated with SET ROLE and a setting), and deletion through the real Supabase Auth service (the cascade is
  * checked against a stand-in auth.users table).
+ *
+ * Round 3 adds the signer binding: the row names the person who answered (user_id) and the table accepts it only from a request signed by that account, both for a fresh
+ * write and for an exact retry of an answer that already exists. The signed-in account is simulated by the `request.jwt.claim.sub` setting that the stand-in auth.uid() reads.
  */
 const MIGRATION = 'supabase/migrations/20261206090000_jobvance_feedback_responses.sql';
 let db: PGlite, sql = '';
@@ -29,6 +32,12 @@ async function insert(values: Record<string, unknown> = {}) {
   const v = row(values);
   return db.query('INSERT INTO public.jobvance_feedback_responses(submission_id,context,step,outcome,reason,price_band,job_family,contact_ok,app_version,session_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
     [v.submission_id, v.context, v.step, v.outcome, v.reason, v.price_band, v.job_family, v.contact_ok, v.app_version, v.session_id]);
+}
+/** An insert that names the person who answered (as the browser now does), whoever signs the request. */
+async function insertFor(userId: string, values: Record<string, unknown> = {}) {
+  const v = row(values);
+  return db.query('INSERT INTO public.jobvance_feedback_responses(user_id,submission_id,context,step,outcome,reason,price_band,job_family,contact_ok,app_version,session_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
+    [userId, v.submission_id, v.context, v.step, v.outcome, v.reason, v.price_band, v.job_family, v.contact_ok, v.app_version, v.session_id]);
 }
 const dismissal = (over: Record<string, unknown> = {}) => ({ outcome: 'dismissed', reason: null, price_band: null, job_family: null, contact_ok: false, ...over });
 const asOwnerCount = async () => { await db.exec('RESET ROLE;'); return Number((await db.query<{ n: number }>('SELECT count(*)::int AS n FROM public.jobvance_feedback_responses')).rows[0].n); };
@@ -234,10 +243,12 @@ describe('a retry is replayed by the table, never accepted on a duplicate-key er
 });
 
 describe('only the signed-in owner can add a row, and nobody but the server side can read one', () => {
-  it('lets a person insert their own row but not another person\'s, and sets nothing the server owns', async () => {
+  it('lets a person insert their own row, naming themselves or not, but not another person\'s, and sets nothing else the server owns', async () => {
     await asUser(owner);
-    await expect(db.query('INSERT INTO public.jobvance_feedback_responses(submission_id,user_id,context,outcome,reason) VALUES(gen_random_uuid(),$1,\'manual\',\'submitted\',\'other\')', [other])).rejects.toThrow(/permission denied/);
-    await expect(db.query('INSERT INTO public.jobvance_feedback_responses(submission_id,user_id,context,outcome,reason) VALUES(gen_random_uuid(),$1,\'manual\',\'submitted\',\'other\')', [owner])).rejects.toThrow(/permission denied/);
+    await expect(db.query('INSERT INTO public.jobvance_feedback_responses(submission_id,user_id,context,outcome,reason) VALUES(gen_random_uuid(),$1,\'manual\',\'submitted\',\'other\')', [other])).rejects.toThrow(/FEEDBACK_SIGNER_MISMATCH/);
+    await db.query('INSERT INTO public.jobvance_feedback_responses(submission_id,user_id,context,outcome,reason) VALUES(gen_random_uuid(),$1,\'manual\',\'submitted\',\'other\')', [owner]);
+    expect(await asOwnerCount()).toBe(1);
+    await db.exec('RESET ROLE; TRUNCATE public.jobvance_feedback_responses;'); await asUser(owner);
     await expect(db.query('INSERT INTO public.jobvance_feedback_responses(submission_id,created_at,context,outcome,reason) VALUES(gen_random_uuid(),now(),\'manual\',\'submitted\',\'other\')')).rejects.toThrow(/permission denied/);
     await expect(db.query('INSERT INTO public.jobvance_feedback_responses(submission_id,id,context,outcome,reason) VALUES(gen_random_uuid(),gen_random_uuid(),\'manual\',\'submitted\',\'other\')')).rejects.toThrow(/permission denied/);
     expect(await asOwnerCount()).toBe(0);
@@ -268,15 +279,16 @@ describe('only the signed-in owner can add a row, and nobody but the server side
     await expect(insert()).rejects.toThrow(/permission denied/);
     await expect(db.query('SELECT * FROM public.jobvance_feedback_responses')).rejects.toThrow(/permission denied/);
     await asUser(null);
-    await expect(insert()).rejects.toThrow(/null value|row-level security|violates/);
+    await expect(insert()).rejects.toThrow(/FEEDBACK_SIGNER_MISMATCH/);   // no signer at all: nothing to compare the row with
+    await expect(insertFor(owner)).rejects.toThrow(/FEEDBACK_SIGNER_MISMATCH/);
   });
   it('grants insert on the answer columns only, nothing on the server-set ones, and nothing at all to anon or public', async () => {
     await db.exec('RESET ROLE;');
     const can = async (role: string, privilege: string, column?: string) => (await db.query<{ ok: boolean }>(
       column ? 'SELECT has_column_privilege($1, $2, $3, $4) AS ok' : 'SELECT has_table_privilege($1, $2, $3) AS ok',
       column ? [role, 'public.jobvance_feedback_responses', column, privilege] : [role, 'public.jobvance_feedback_responses', privilege])).rows[0].ok;
-    for (const column of ['submission_id', 'context', 'step', 'outcome', 'reason', 'price_band', 'job_family', 'contact_ok', 'app_version', 'session_id']) expect(await can('authenticated', 'INSERT', column), column).toBe(true);
-    for (const column of ['id', 'created_at', 'user_id']) expect(await can('authenticated', 'INSERT', column), column).toBe(false);
+    for (const column of ['user_id', 'submission_id', 'context', 'step', 'outcome', 'reason', 'price_band', 'job_family', 'contact_ok', 'app_version', 'session_id']) expect(await can('authenticated', 'INSERT', column), column).toBe(true);
+    for (const column of ['id', 'created_at']) expect(await can('authenticated', 'INSERT', column), column).toBe(false);
     for (const privilege of ['SELECT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) expect(await can('authenticated', privilege), privilege).toBe(false);
     for (const privilege of ['SELECT', 'INSERT', 'UPDATE', 'DELETE']) expect(await can('anon', privilege), `anon ${privilege}`).toBe(false);
     for (const column of ['id', 'user_id', 'reason', 'contact_ok']) { expect(await can('anon', 'SELECT', column)).toBe(false); expect(await can('authenticated', 'SELECT', column)).toBe(false); expect(await can('authenticated', 'UPDATE', column)).toBe(false); }
@@ -304,6 +316,121 @@ describe('only the signed-in owner can add a row, and nobody but the server side
     await db.query('DELETE FROM auth.users WHERE id=$1', [owner]);
     expect(await asOwnerCount()).toBe(1);
     expect((await db.query<{ user_id: string }>('SELECT user_id FROM public.jobvance_feedback_responses')).rows[0].user_id).toBe(other);
+  });
+});
+
+describe('a write is bound to the person who answered (round 3)', () => {
+  const message = async (action: () => Promise<unknown>) => { try { await action(); return ''; } catch (error) { return String((error as Error).message); } };
+  const code = async (action: () => Promise<unknown>) => { try { await action(); return null; } catch (error) { return (error as { code?: string }).code ?? 'unknown'; } };
+  const inserted = async (action: () => Promise<unknown>) => Number((await action() as { affectedRows?: number }).affectedRows ?? -1);
+  const answer = (id: string, over: Record<string, unknown> = {}) => ({ submission_id: id, context: 'pricing_leave', step: '/pricing', reason: 'price', price_band: 'up_to_5', contact_ok: true, ...over });
+  const rowsFor = async (userId: string) => { await db.exec('RESET ROLE;'); return Number((await db.query<{ n: number }>('SELECT count(*)::int AS n FROM public.jobvance_feedback_responses WHERE user_id=$1', [userId])).rows[0].n); };
+
+  describe('a fresh write', () => {
+    it('is stored when the row names the signer, under that account', async () => {
+      expect(await inserted(() => insertFor(owner, answer(randomUUID())))).toBe(1);
+      expect(await rowsFor(owner)).toBe(1);
+      expect(await rowsFor(other)).toBe(0);
+    });
+    it('is refused when the row names someone other than the signer, and nothing is stored under either account', async () => {
+      await asUser(owner);
+      expect(await message(() => insertFor(other, answer(randomUUID())))).toMatch(/FEEDBACK_SIGNER_MISMATCH/);
+      await asUser(owner);
+      expect(await code(() => insertFor(other, answer(randomUUID())))).toBe('42501');   // a privilege refusal, which the client counts as a definite refusal
+      await asUser(other);   // the session changed after the browser checked: the row still names the first account
+      expect(await message(() => insertFor(owner, answer(randomUUID())))).toMatch(/FEEDBACK_SIGNER_MISMATCH/);
+      expect(await rowsFor(owner)).toBe(0);
+      expect(await rowsFor(other)).toBe(0);
+    });
+    it('is refused when nobody is signed in (no account on the request), even with an id named', async () => {
+      await asUser(null);
+      expect(await message(() => insertFor(owner, answer(randomUUID())))).toMatch(/FEEDBACK_SIGNER_MISMATCH/);
+      expect(await rowsFor(owner)).toBe(0);
+    });
+    it('is refused by the insert policy alone as well: with the trigger off the same mismatch is a row-level security refusal', async () => {
+      await db.exec('RESET ROLE; ALTER TABLE public.jobvance_feedback_responses DISABLE TRIGGER jobvance_feedback_rate_limit;');
+      await asUser(owner);
+      expect(await message(() => insertFor(other, answer(randomUUID())))).toMatch(/row-level security/);
+      await asUser(other);
+      expect(await message(() => insertFor(owner, answer(randomUUID())))).toMatch(/row-level security/);
+      await db.exec('RESET ROLE; ALTER TABLE public.jobvance_feedback_responses ENABLE TRIGGER jobvance_feedback_rate_limit;');
+      expect(await rowsFor(owner)).toBe(0);
+      expect(await rowsFor(other)).toBe(0);
+    });
+    it('still defaults to the signer for a client that names nobody, and the daily limit still applies to a named row', async () => {
+      await insert(answer(randomUUID()));
+      await db.exec('RESET ROLE;');
+      expect((await db.query<{ user_id: string }>('SELECT user_id FROM public.jobvance_feedback_responses')).rows).toEqual([{ user_id: owner }]);
+      await asUser(owner);
+      for (let index = 0; index < 9; index += 1) await insertFor(owner);
+      expect(await message(() => insertFor(owner))).toMatch(/FEEDBACK_RATE_LIMIT/);
+      expect(await rowsFor(owner)).toBe(10);
+    });
+  });
+
+  describe('an answer that already exists', () => {
+    const seed = async () => { const id = randomUUID(); await insertFor(owner, answer(id)); await asUser(owner); return id; };
+    it('is replayed for its owner: the exact retry, named or not, succeeds and inserts nothing', async () => {
+      const id = await seed();
+      expect(await inserted(() => insertFor(owner, answer(id)))).toBe(0);
+      expect(await inserted(() => insert(answer(id)))).toBe(0);
+      expect(await rowsFor(owner)).toBe(1);
+    });
+    it('is not acknowledged to a session that is signed by someone else: the exact payload naming the owner is refused, and the stored answer keeps its reply permission', async () => {
+      const id = await seed();
+      await asUser(other);   // the session changed between the check and the write
+      expect(await message(() => insertFor(owner, answer(id)))).toMatch(/FEEDBACK_SIGNER_MISMATCH/);
+      expect(await code(() => insertFor(owner, answer(id)))).toBe('42501');
+      expect(await rowsFor(owner)).toBe(1);
+      expect(await rowsFor(other)).toBe(0);
+      await db.exec('RESET ROLE;');
+      expect((await db.query<{ user_id: string; contact_ok: boolean; price_band: string }>('SELECT user_id, contact_ok, price_band FROM public.jobvance_feedback_responses')).rows).toEqual([{ user_id: owner, contact_ok: true, price_band: 'up_to_5' }]);
+    });
+    it('is refused to its owner\'s signature when the row names someone else, and a changed payload from the wrong signer is a signer refusal, not a conflict', async () => {
+      const id = await seed();
+      expect(await message(() => insertFor(other, answer(id)))).toMatch(/FEEDBACK_SIGNER_MISMATCH/);
+      await asUser(other);
+      expect(await message(() => insertFor(owner, answer(id, { contact_ok: false })))).toMatch(/FEEDBACK_SIGNER_MISMATCH/);
+      expect(await rowsFor(owner)).toBe(1);
+      expect(await rowsFor(other)).toBe(0);
+    });
+    it('keeps the other protections: another account naming itself under the same id is a conflict, and a changed payload from the owner is a conflict', async () => {
+      const id = await seed();
+      await asUser(other);
+      expect(await message(() => insertFor(other, answer(id)))).toMatch(/FEEDBACK_SUBMISSION_CONFLICT/);
+      await asUser(owner);
+      expect(await message(() => insertFor(owner, answer(id, { contact_ok: false })))).toMatch(/FEEDBACK_SUBMISSION_CONFLICT/);
+      expect(await rowsFor(owner)).toBe(1);
+      expect(await rowsFor(other)).toBe(0);
+    });
+    it('replays the tenth answer for its owner at the limit and still refuses a foreign signature on it', async () => {
+      for (let index = 0; index < 9; index += 1) await insertFor(owner);
+      const tenth = randomUUID();
+      expect(await inserted(() => insertFor(owner, answer(tenth)))).toBe(1);
+      expect(await inserted(() => insertFor(owner, answer(tenth)))).toBe(0);
+      await asUser(other);
+      expect(await message(() => insertFor(owner, answer(tenth)))).toMatch(/FEEDBACK_SIGNER_MISMATCH/);
+      expect(await rowsFor(owner)).toBe(10);
+    });
+    it('shows the signer check is what refuses it: with it removed from the function, a foreign signature on an exact retry would be acknowledged as stored (the replay never reaches the policy)', async () => {
+      const id = await seed();
+      await db.exec('RESET ROLE;');
+      const start = sql.indexOf('CREATE FUNCTION public.jobvance_feedback_rate_limit()');
+      const end = sql.indexOf('END $$;', start) + 'END $$;'.length;
+      const original = sql.slice(start, end).replace('CREATE FUNCTION', 'CREATE OR REPLACE FUNCTION');
+      const weakened = original.replace(/IF auth\.uid\(\) IS NULL OR NEW\.user_id IS DISTINCT FROM auth\.uid\(\) THEN[\s\S]*?END IF;/, '');
+      expect(weakened).not.toBe(original);
+      expect(weakened).not.toContain('FEEDBACK_SIGNER_MISMATCH');
+      await db.exec(weakened);
+      try {
+        await asUser(other);
+        expect(await inserted(() => insertFor(owner, answer(id)))).toBe(0);   // no error: the exact retry is skipped and would be acknowledged to the wrong session
+      } finally {
+        await db.exec('RESET ROLE;'); await db.exec(original);
+      }
+      await asUser(other);
+      expect(await message(() => insertFor(owner, answer(id)))).toMatch(/FEEDBACK_SIGNER_MISMATCH/);   // the migration's own function refuses it again
+    });
   });
 });
 
@@ -341,6 +468,8 @@ describe('at most 10 rows per person per rolling day', () => {
     expect(fn.prosrc).toContain('pg_advisory_xact_lock(hashtextextended(NEW.user_id::text, 0))');
     expect(fn.prosrc).toContain('pg_advisory_xact_lock(hashtextextended(NEW.submission_id::text, 1))');
     expect(fn.prosrc.indexOf('FEEDBACK_SUBMISSION_CONFLICT')).toBeLessThan(fn.prosrc.indexOf('FEEDBACK_RATE_LIMIT'));   // the replay check runs before the limit
+    expect(fn.prosrc.indexOf('FEEDBACK_SIGNER_MISMATCH')).toBeLessThan(fn.prosrc.indexOf('RETURN NULL'));              // the signer is checked before any replay can return
+    expect(fn.prosrc.indexOf('FEEDBACK_SIGNER_MISMATCH')).toBeLessThan(fn.prosrc.indexOf('pg_advisory_xact_lock'));
     await asUser(owner);
     await expect(db.query('SELECT public.jobvance_feedback_rate_limit()')).rejects.toThrow(/permission denied/);
   });

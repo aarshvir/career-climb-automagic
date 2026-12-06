@@ -6,6 +6,8 @@ BEGIN;
 CREATE TABLE public.jobvance_feedback_responses (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   created_at timestamptz NOT NULL DEFAULT now(),
+  -- The person who answered. The browser names them in the row (the account it checked when they pressed Send) and the table accepts the row only when the request is
+  -- signed by that same account (the insert policy and the trigger below). The default is the signer, for a client that does not name anyone.
   user_id uuid NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
   -- Made once in the browser when a person sends an answer (or dismisses) and sent unchanged by every retry. The insert trigger below answers an exact repeat
   -- from the same person without inserting a second row, and refuses any other use of the same id; the unique constraint is only the backstop.
@@ -39,11 +41,14 @@ ALTER TABLE public.jobvance_feedback_responses ENABLE ROW LEVEL SECURITY;
 CREATE POLICY jobvance_feedback_owner_insert ON public.jobvance_feedback_responses FOR INSERT TO authenticated WITH CHECK (auth.uid() = user_id);
 
 REVOKE ALL ON public.jobvance_feedback_responses FROM PUBLIC, anon, authenticated;
--- Column-level grant: id, created_at and user_id are always server-set (user_id defaults to the caller).
-GRANT INSERT (submission_id, context, step, outcome, reason, price_band, job_family, contact_ok, app_version, session_id) ON public.jobvance_feedback_responses TO authenticated;
+-- Column-level grant: id and created_at are always server-set. user_id may be named, but only as the signer's own id (policy and trigger).
+GRANT INSERT (user_id, submission_id, context, step, outcome, reason, price_band, job_family, contact_ok, app_version, session_id) ON public.jobvance_feedback_responses TO authenticated;
 
--- Before every insert (a definer function, because the people themselves cannot read the table), under two advisory locks (the person, then the submission id, so
--- two concurrent inserts see each other):
+-- Before every insert (a definer function, because the people themselves cannot read the table):
+--  0. Signer. The row's user_id must be the account the request is signed by (auth.uid()), otherwise FEEDBACK_SIGNER_MISMATCH (42501) and nothing is stored under either
+--     account. This is also checked by the insert policy, but a replay below returns without inserting, so it never reaches the policy: without this check an exact retry
+--     signed by another account would be acknowledged as stored. It runs before anything else, so a changed session is refused whether the answer is new or already stored.
+-- Then, under two advisory locks (the person, then the submission id, so two concurrent inserts see each other):
 --  1. Replay. If a row with this submission_id exists: from the same person with the same context, step, outcome, reason, price_band, job_family and contact_ok, the
 --     insert is an exact retry of an answer that is already stored, and is skipped (RETURN NULL: no error, nothing inserted, the client counts it as stored). Anything
 --     else, another person's id or any different field, raises FEEDBACK_SUBMISSION_CONFLICT. This runs before the limit, so an exact retry of the tenth answer succeeds.
@@ -53,6 +58,9 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
 DECLARE
   existing public.jobvance_feedback_responses%ROWTYPE;
 BEGIN
+  IF auth.uid() IS NULL OR NEW.user_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'FEEDBACK_SIGNER_MISMATCH' USING ERRCODE = '42501';
+  END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended(NEW.user_id::text, 0));
   PERFORM pg_advisory_xact_lock(hashtextextended(NEW.submission_id::text, 1));
   SELECT * INTO existing FROM public.jobvance_feedback_responses r WHERE r.submission_id = NEW.submission_id;
@@ -78,6 +86,6 @@ REVOKE ALL ON FUNCTION public.jobvance_feedback_rate_limit() FROM PUBLIC, anon, 
 CREATE TRIGGER jobvance_feedback_rate_limit BEFORE INSERT ON public.jobvance_feedback_responses
   FOR EACH ROW EXECUTE FUNCTION public.jobvance_feedback_rate_limit();
 
-COMMENT ON TABLE public.jobvance_feedback_responses IS 'Optional drop-off questionnaire answers and dismissals. Fixed choices only, no free text. Insert-only for signed-in people. Stored with the account and deleted with it (ON DELETE CASCADE). An exact retry of a stored answer is skipped by the insert trigger; any other reuse of a submission_id is refused.';
+COMMENT ON TABLE public.jobvance_feedback_responses IS 'Optional drop-off questionnaire answers and dismissals. Fixed choices only, no free text. Insert-only for signed-in people. Stored with the account and deleted with it (ON DELETE CASCADE). A row is accepted only from a request signed by the account it names; an exact retry of a stored answer is skipped by the insert trigger; any other reuse of a submission_id is refused.';
 
 COMMIT;

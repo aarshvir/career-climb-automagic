@@ -68,8 +68,8 @@ describe('the questions: codes and exact wording', () => {
 
 describe('what is stored', () => {
   it('has no free text anywhere in what is built or stored', async () => {
-    const row = buildFeedbackRow({ context: 'manual', outcome: 'submitted', reason: 'other', contactOk: true, ...({ detail: 'a long personal note' } as object) });
-    expect(Object.keys(row).sort()).toEqual(['app_version', 'contact_ok', 'context', 'job_family', 'outcome', 'price_band', 'reason', 'session_id', 'step', 'submission_id']);
+    const row = buildFeedbackRow({ userId: user, context: 'manual', outcome: 'submitted', reason: 'other', contactOk: true, ...({ detail: 'a long personal note' } as object) });
+    expect(Object.keys(row).sort()).toEqual(['app_version', 'contact_ok', 'context', 'job_family', 'outcome', 'price_band', 'reason', 'session_id', 'step', 'submission_id', 'user_id']);
     expect(JSON.stringify(row)).not.toContain('personal note');
   });
   it('keeps a query string and fragment out of the step', () => {
@@ -84,13 +84,13 @@ describe('what is stored', () => {
   it('builds a submitted row with the answer, and a dismissal row with none', () => {
     window.sessionStorage.setItem('jv_visit_v2', JSON.stringify({ id: VISIT }));
     const id = '33333333-3333-4333-8333-333333333333';
-    const submitted = buildFeedbackRow({ context: 'onboarding_leave', outcome: 'submitted', step: 'roles', reason: 'no_fit_jobs', jobFamily: 'healthcare', contactOk: true, submissionId: id });
-    expect(submitted).toEqual({ submission_id: id, context: 'onboarding_leave', step: 'roles', outcome: 'submitted', reason: 'no_fit_jobs', price_band: null, job_family: 'healthcare', contact_ok: true, app_version: null, session_id: VISIT });
-    const dismissed = buildFeedbackRow({ context: 'pricing_leave', outcome: 'dismissed', step: '/pricing?plan=x', reason: 'price', priceBand: 'free', jobFamily: 'tech', contactOk: true, submissionId: id });
-    expect(dismissed).toEqual({ submission_id: id, context: 'pricing_leave', step: '/pricing', outcome: 'dismissed', reason: null, price_band: null, job_family: null, contact_ok: false, app_version: null, session_id: VISIT });
+    const submitted = buildFeedbackRow({ userId: user, context: 'onboarding_leave', outcome: 'submitted', step: 'roles', reason: 'no_fit_jobs', jobFamily: 'healthcare', contactOk: true, submissionId: id });
+    expect(submitted).toEqual({ submission_id: id, user_id: user, context: 'onboarding_leave', step: 'roles', outcome: 'submitted', reason: 'no_fit_jobs', price_band: null, job_family: 'healthcare', contact_ok: true, app_version: null, session_id: VISIT });
+    const dismissed = buildFeedbackRow({ userId: user, context: 'pricing_leave', outcome: 'dismissed', step: '/pricing?plan=x', reason: 'price', priceBand: 'free', jobFamily: 'tech', contactOk: true, submissionId: id });
+    expect(dismissed).toEqual({ submission_id: id, user_id: user, context: 'pricing_leave', step: '/pricing', outcome: 'dismissed', reason: null, price_band: null, job_family: null, contact_ok: false, app_version: null, session_id: VISIT });
   });
   it('sends the price chip only with the price answer, the job family only with "no fit", and the contact choice only with an answer that has a second screen', () => {
-    const base = { context: 'manual' as const, outcome: 'submitted' as const, priceBand: 'up_to_5' as const, jobFamily: 'finance' as const, contactOk: true };
+    const base = { userId: user, context: 'manual' as const, outcome: 'submitted' as const, priceBand: 'up_to_5' as const, jobFamily: 'finance' as const, contactOk: true };
     expect(buildFeedbackRow({ ...base, reason: 'price' })).toMatchObject({ price_band: 'up_to_5', job_family: null, contact_ok: true });
     expect(buildFeedbackRow({ ...base, reason: 'no_fit_jobs' })).toMatchObject({ price_band: null, job_family: 'finance', contact_ok: true });
     for (const reason of ['unclear', 'trust', 'too_long', 'broken', 'other'] as const) expect(buildFeedbackRow({ ...base, reason })).toMatchObject({ price_band: null, job_family: null, contact_ok: true });
@@ -103,7 +103,7 @@ describe('what is stored', () => {
     const a = newSubmissionId(), b = newSubmissionId();
     expect(a).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     expect(a).not.toBe(b);
-    expect(buildFeedbackRow({ context: 'manual', outcome: 'dismissed' }, a).submission_id).toBe(a);
+    expect(buildFeedbackRow({ userId: user, context: 'manual', outcome: 'dismissed' }, a).submission_id).toBe(a);
   });
   it('reads the analytics session id the tracker keeps, and nothing else', () => {
     expect(analyticsSessionId()).toBeNull();
@@ -121,12 +121,13 @@ describe('sending: one answer, one row, and what counts as stored', () => {
     const insert = vi.fn(() => result());
     return { client: { from: () => ({ insert }) } as unknown as FeedbackClient, insert };
   };
-  const answer = { context: 'manual' as const, outcome: 'submitted' as const, reason: 'price' as const, priceBand: 'up_to_5' as const, contactOk: true };
-  it('inserts one row into the questionnaire table and reports it stored, never sending user_id or created_at', async () => {
+  const answer = { userId: user, context: 'manual' as const, outcome: 'submitted' as const, reason: 'price' as const, priceBand: 'up_to_5' as const, contactOk: true };
+  it('inserts one row into the questionnaire table and reports it stored, naming the person who answered and never sending id or created_at', async () => {
     const { client: fake, insert } = client(() => Promise.resolve({ error: null }));
-    expect(await sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other' }, { client: fake })).toBe('stored');
+    expect(await sendFeedback({ userId: user, context: 'manual', outcome: 'submitted', reason: 'other' }, { client: fake })).toBe('stored');
     expect(insert).toHaveBeenCalledTimes(1);
-    expect(Object.keys(insert.mock.calls[0][0] as object).sort()).toEqual(['app_version', 'contact_ok', 'context', 'job_family', 'outcome', 'price_band', 'reason', 'session_id', 'step', 'submission_id']);
+    expect(Object.keys(insert.mock.calls[0][0] as object).sort()).toEqual(['app_version', 'contact_ok', 'context', 'job_family', 'outcome', 'price_band', 'reason', 'session_id', 'step', 'submission_id', 'user_id']);
+    expect((insert.mock.calls[0][0] as { user_id: string }).user_id).toBe(user);
   });
   it('counts only a response with no error as stored: a duplicate-key error, however it is worded, is not an acknowledgement', async () => {
     for (const error of [{ code: '23505', message: 'duplicate key value violates unique constraint "jobvance_feedback_submission_id_key"' }, { code: '23505', message: 'unrelated unique constraint' }, { code: '23505' }]) {
@@ -144,6 +145,7 @@ describe('sending: one answer, one row, and what counts as stored', () => {
       { error: { code: 'P0001', message: 'FEEDBACK_RATE_LIMIT' }, status: 400 }, { error: { code: 'P0001', message: 'FEEDBACK_SUBMISSION_CONFLICT' }, status: 400 },
       { error: { code: '23505', message: 'duplicate key' }, status: 409 }, { error: { code: '22P02', message: 'invalid input syntax for type uuid' }, status: 400 },
       { error: { code: 'PGRST301', message: 'JWT expired' }, status: 401 }, { error: { message: 'FEEDBACK_RATE_LIMIT' } }, { error: { message: 'Forbidden' }, status: 403 },
+      { error: { code: '42501', message: 'FEEDBACK_SIGNER_MISMATCH' }, status: 403 }, { error: { message: 'FEEDBACK_SIGNER_MISMATCH' } }, { error: { message: 'Session expired' }, status: 401 },
     ];
     const unconfirmed = [
       { error: { message: 'TypeError: Failed to fetch', details: '', hint: '', code: '' }, status: 0 }, { error: { message: 'Bad Gateway', code: '' }, status: 502 }, { error: { message: 'Service Unavailable' }, status: 503 },
@@ -154,11 +156,11 @@ describe('sending: one answer, one row, and what counts as stored', () => {
     for (const response of unconfirmed) expect(classifyInsertResult(response), JSON.stringify(response)).toBe('unconfirmed');
   });
   it('never rejects or throws: a refusal is rejected, a network error, a throw and a stall are unconfirmed', async () => {
-    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: client(() => Promise.resolve({ error: { code: 'P0001', message: 'FEEDBACK_RATE_LIMIT' } })).client })).toBe('rejected');
-    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: client(() => Promise.resolve({ error: { message: 'TypeError: Failed to fetch' }, status: 0 })).client })).toBe('unconfirmed');
-    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: client(() => { throw new Error('offline'); }).client })).toBe('unconfirmed');
+    expect(await sendFeedback({ userId: user, context: 'manual', outcome: 'dismissed' }, { client: client(() => Promise.resolve({ error: { code: 'P0001', message: 'FEEDBACK_RATE_LIMIT' } })).client })).toBe('rejected');
+    expect(await sendFeedback({ userId: user, context: 'manual', outcome: 'dismissed' }, { client: client(() => Promise.resolve({ error: { message: 'TypeError: Failed to fetch' }, status: 0 })).client })).toBe('unconfirmed');
+    expect(await sendFeedback({ userId: user, context: 'manual', outcome: 'dismissed' }, { client: client(() => { throw new Error('offline'); }).client })).toBe('unconfirmed');
     vi.useFakeTimers();
-    const pending = sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: client(() => new Promise(() => undefined)).client, timeoutMs: 1000 });
+    const pending = sendFeedback({ userId: user, context: 'manual', outcome: 'dismissed' }, { client: client(() => new Promise(() => undefined)).client, timeoutMs: 1000 });
     expect(feedbackRequestInFlight()).toBe(true);
     await vi.advanceTimersByTimeAsync(1000);
     expect(await pending).toBe('unconfirmed');
@@ -192,14 +194,14 @@ describe('sending: one answer, one row, and what counts as stored', () => {
       return { client: { from: () => ({ insert }), auth: { getSession: () => Promise.resolve({ data: { session: sessionUser ? { user: { id: sessionUser } } : null } }) } } as unknown as FeedbackClient, insert };
     };
     const same = withSession('user-a'), other = withSession('user-b'), none = withSession(null);
-    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: same.client, userId: 'user-a' })).toBe('stored');
+    expect(await sendFeedback({ userId: 'user-a', context: 'manual', outcome: 'dismissed' }, { client: same.client })).toBe('stored');
     expect(same.insert).toHaveBeenCalledTimes(1);
-    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: other.client, userId: 'user-a' })).toBe('rejected');
-    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: none.client, userId: 'user-a' })).toBe('rejected');
+    expect(await sendFeedback({ userId: 'user-a', context: 'manual', outcome: 'dismissed' }, { client: other.client })).toBe('rejected');
+    expect(await sendFeedback({ userId: 'user-a', context: 'manual', outcome: 'dismissed' }, { client: none.client })).toBe('rejected');
     expect(other.insert).not.toHaveBeenCalled();
     expect(none.insert).not.toHaveBeenCalled();
     const broken = { from: () => ({ insert: vi.fn() }), auth: { getSession: () => Promise.reject(new Error('offline')) } } as unknown as FeedbackClient;
-    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: broken, userId: 'user-a' })).toBe('unconfirmed');   // nothing was sent, so trying again is safe
+    expect(await sendFeedback({ userId: 'user-a', context: 'manual', outcome: 'dismissed' }, { client: broken })).toBe('unconfirmed');   // nothing was sent, so trying again is safe
   });
 });
 

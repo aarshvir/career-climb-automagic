@@ -13,6 +13,8 @@ export * from './feedback-codes';
  *  - the answer (or a dismissal) is one row in `jobvance_feedback_responses` through the existing Supabase client, with fixed choices only (no free text).
  *    One answer has one identity and one payload: the `submission_id` and the row are made when the person sends, and a retry sends exactly that row. Only a response
  *    with no error counts as stored (the table skips an exact retry without an error and refuses any other reuse of the id). No analytics event is sent from here.
+ *    The row also names the person who answered (`user_id`, the account checked when they sent it). The table accepts it only when the request is signed by that same
+ *    account, so a session that changed between the check and the write is refused and nothing is stored under either account.
  * Everything is stored per person in this browser only; the server limit (10 rows per person per day) backs it up.
  */
 const BOOK_PREFIX = 'jv_survey_v1:';
@@ -198,18 +200,21 @@ export function newSubmissionId(): string {
 }
 
 export interface FeedbackAnswer {
+  /** The account that answered, as checked when the person sent it. It travels in the row so the table can refuse a request signed by anyone else. */
+  userId: string;
   context: FeedbackContext; outcome: FeedbackOutcome; step?: string | null;
   reason?: FeedbackReason | null; priceBand?: PriceBand | null; jobFamily?: JobFamily | null; contactOk?: boolean;
   /** Made once per deliberate answer or dismissal; a retry passes the same one. */
   submissionId?: string;
 }
 export interface FeedbackRow {
-  submission_id: string; context: FeedbackContext; step: string | null; outcome: FeedbackOutcome; reason: FeedbackReason | null; price_band: PriceBand | null;
+  submission_id: string; user_id: string; context: FeedbackContext; step: string | null; outcome: FeedbackOutcome; reason: FeedbackReason | null; price_band: PriceBand | null;
   job_family: JobFamily | null; contact_ok: boolean; app_version: string | null; session_id: string | null;
 }
 /**
  * The row exactly as inserted. A dismissal carries no answer and no contact choice; a chip only travels with the reason that asks for it; the contact choice only
- * with an answer that has a second screen. `user_id` and `created_at` are never sent: the server sets them.
+ * with an answer that has a second screen. `user_id` is the account that answered (the table refuses the row unless the request is signed by that same account); `id` and
+ * `created_at` are never sent: the server sets them.
  */
 export function buildFeedbackRow(answer: FeedbackAnswer, submissionId: string = answer.submissionId ?? newSubmissionId()): FeedbackRow {
   const submitted = answer.outcome === 'submitted' && !!answer.reason && (FEEDBACK_REASONS as readonly string[]).includes(answer.reason);
@@ -217,7 +222,7 @@ export function buildFeedbackRow(answer: FeedbackAnswer, submissionId: string = 
   const band = follow.kind === 'chips' && follow.field === 'price_band' && PRICE_BANDS.some(item => item.code === answer.priceBand) ? answer.priceBand ?? null : null;
   const family = follow.kind === 'chips' && follow.field === 'job_family' && JOB_FAMILIES.some(item => item.code === answer.jobFamily) ? answer.jobFamily ?? null : null;
   return {
-    submission_id: submissionId, context: answer.context, step: cleanStep(answer.step), outcome: submitted ? 'submitted' : 'dismissed', reason: submitted ? answer.reason ?? null : null,
+    submission_id: submissionId, user_id: answer.userId, context: answer.context, step: cleanStep(answer.step), outcome: submitted ? 'submitted' : 'dismissed', reason: submitted ? answer.reason ?? null : null,
     price_band: band, job_family: family, contact_ok: submitted && follow.kind !== 'none' && answer.contactOk === true, app_version: appVersion(), session_id: analyticsSessionId(),
   };
 }
@@ -225,7 +230,7 @@ export function buildFeedbackRow(answer: FeedbackAnswer, submissionId: string = 
 export interface InsertResponse { error: unknown; status?: number }
 export interface FeedbackClient {
   from(table: 'jobvance_feedback_responses'): { insert(row: FeedbackRow): PromiseLike<InsertResponse> };
-  /** When present, the answer is sent only while this session still belongs to the person who saw the card. */
+  /** When present, the answer is sent only while this session belongs to the person named in the row (the table checks the same thing again, on the request that actually arrives). */
   auth?: { getSession(): PromiseLike<{ data: { session: { user: { id: string } } | null } }> };
 }
 const TIMEOUT_MS = 6000;
@@ -245,26 +250,28 @@ export function classifyInsertResult(response: InsertResponse | null | undefined
   const message = typeof error === 'object' && error !== null && typeof error.message === 'string' ? error.message : '';
   const status = typeof response.status === 'number' ? response.status : undefined;
   if (status === 0 || (status !== undefined && status >= 500) || /^PGRST00[0-3]$/.test(code)) return 'unconfirmed';
-  if (/^(22|23|42)[0-9A-Z]{3}$/.test(code) || code === 'P0001' || /^PGRST/.test(code) || /FEEDBACK_(RATE_LIMIT|SUBMISSION_CONFLICT)/.test(message)) return 'rejected';
+  if (/^(22|23|42)[0-9A-Z]{3}$/.test(code) || code === 'P0001' || /^PGRST/.test(code) || /FEEDBACK_(RATE_LIMIT|SUBMISSION_CONFLICT|SIGNER_MISMATCH)/.test(message)) return 'rejected';
   if (status !== undefined && status >= 400) return 'rejected';
   return 'unconfirmed';
 }
 
 const pending = new Map<string, Promise<SendResult>>();
-async function insertOnce(row: FeedbackRow, client: FeedbackClient, userId: string | undefined): Promise<SendResult> {
-  if (userId && client.auth?.getSession) {
-    let owner: string | undefined;
-    try { owner = (await client.auth.getSession()).data.session?.user.id; } catch { return 'unconfirmed'; }   // nothing has been sent yet: trying again is safe
-    if (owner !== userId) return 'rejected';                                                              // the session belongs to someone else now: nothing is sent
+async function insertOnce(row: FeedbackRow, client: FeedbackClient): Promise<SendResult> {
+  if (client.auth?.getSession) {
+    let signedInAs: string | undefined;
+    try { signedInAs = (await client.auth.getSession()).data.session?.user.id; } catch { return 'unconfirmed'; }   // nothing has been sent yet: trying again is safe
+    if (signedInAs !== row.user_id) return 'rejected';                                                           // the session belongs to someone else now: nothing is sent
   }
+  // The row names the person who answered, so the table refuses it if the request that actually leaves is signed by another session (one that took over after the check above).
   return classifyInsertResult(await client.from('jobvance_feedback_responses').insert(row));
 }
 /**
- * Sends exactly this row (the caller made it once, with its `submission_id`, and keeps it for every retry). Never rejects and never throws, so nothing waiting on it can be
- * stuck. A call for an id that is still pending joins that call (one request for a double activation). A retry after `unconfirmed` sends the same row again; a request that
- * outlives the time limit finishes in the background. With `userId`, nothing is sent unless the current session is that person's.
+ * Sends exactly this row (the caller made it once, with its `submission_id` and the `user_id` of the person who answered, and keeps it for every retry). Never rejects and never
+ * throws, so nothing waiting on it can be stuck. A call for an id that is still pending joins that call (one request for a double activation). A retry after `unconfirmed` sends
+ * the same row again; a request that outlives the time limit finishes in the background. Nothing is sent unless the current session is the row's person, and the table refuses
+ * the row unless the request is signed by that same person.
  */
-export function sendFeedbackRow(row: FeedbackRow, options: { client?: FeedbackClient; timeoutMs?: number; userId?: string } = {}): Promise<SendResult> {
+export function sendFeedbackRow(row: FeedbackRow, options: { client?: FeedbackClient; timeoutMs?: number } = {}): Promise<SendResult> {
   if (!isFeedbackContext(row.context)) return Promise.resolve('rejected');
   const joined = pending.get(row.submission_id);
   if (joined) return joined;
@@ -272,14 +279,14 @@ export function sendFeedbackRow(row: FeedbackRow, options: { client?: FeedbackCl
   inFlight += 1;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const run: Promise<SendResult> = Promise.race([
-    (async (): Promise<SendResult> => { try { return await insertOnce(row, client, options.userId); } catch { return 'unconfirmed'; } })(),
+    (async (): Promise<SendResult> => { try { return await insertOnce(row, client); } catch { return 'unconfirmed'; } })(),
     new Promise<SendResult>(resolve => { timer = setTimeout(() => resolve('unconfirmed'), options.timeoutMs ?? TIMEOUT_MS); }),
   ]).finally(() => { if (timer) clearTimeout(timer); inFlight = Math.max(0, inFlight - 1); if (pending.get(row.submission_id) === run) pending.delete(row.submission_id); });
   pending.set(row.submission_id, run);
   return run;
 }
 /** Builds the row for an answer (or a dismissal) and sends it once. For a retry, keep the row from `buildFeedbackRow` and use `sendFeedbackRow`. */
-export function sendFeedback(answer: FeedbackAnswer, options: { client?: FeedbackClient; timeoutMs?: number; userId?: string } = {}): Promise<SendResult> {
+export function sendFeedback(answer: FeedbackAnswer, options: { client?: FeedbackClient; timeoutMs?: number } = {}): Promise<SendResult> {
   if (!isFeedbackContext(answer.context)) return Promise.resolve('rejected');
   const id = answer.submissionId && UUID.test(answer.submissionId) ? answer.submissionId : newSubmissionId();
   return sendFeedbackRow(buildFeedbackRow(answer, id), options);
