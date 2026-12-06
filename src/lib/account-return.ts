@@ -2,6 +2,7 @@ import { isSavedCheckContinuationPath, type SavedCheckContinuationPath } from '.
 import { isApplicationSourcePath, type ApplicationSourcePath } from './application-source-selection';
 import { passPlans, type PassPlanKey } from './pass-plans';
 import { isLoopSubscriptionPlan, subscriptionPlans, type LoopSubscriptionPlan } from './subscription-plans';
+import { FEEDBACK_CONTEXTS, type FeedbackContext } from './feedback-codes';
 import {isLocalizedLoopPricingReturn,isLoopLocalCountry,isLoopLocalCurrency,loopPricingReturn,type LocalizedLoopPricingReturn,type LoopPriceMarket} from './loop-local-prices';
 
 const KEY = 'jobvance_account_return_v1';
@@ -18,8 +19,11 @@ const workspacePaths: readonly string[] = ['/dashboard', '/dashboard?tab=cv', '/
 // Choosing a pass while signed out returns to the Pricing page with that plan shown, never to checkout.
 type PricingReturn = '/pricing' | `/pricing?plan=${PassPlanKey}` | `/pricing?loopPlan=${LoopSubscriptionPlan}` | LocalizedLoopPricingReturn;
 const pricingPaths: readonly string[] = ['/pricing', ...passPlans.map(plan => `/pricing?plan=${plan.key}`), ...subscriptionPlans.map(plan => `/pricing?loopPlan=${plan.id}`)];
-type PrivateReturn = LoopReturn | AdminReturn | WorkspaceReturn | SavedCheckContinuationPath | ApplicationSourcePath | '/applications' | '/onboarding' | '/check' | PricingReturn;
-const privateReturnPaths = [...loopPaths, ...adminPaths, ...workspacePaths, '/applications', '/onboarding', '/check', ...pricingPaths];
+// The feedback page is a safe destination after sign-in: a fixed path with one allow-listed context, nothing else.
+type FeedbackReturn = '/feedback' | `/feedback?ctx=${FeedbackContext}`;
+const feedbackPaths: readonly string[] = ['/feedback', ...FEEDBACK_CONTEXTS.map(context => `/feedback?ctx=${context}`)];
+type PrivateReturn = LoopReturn | AdminReturn | WorkspaceReturn | SavedCheckContinuationPath | ApplicationSourcePath | '/applications' | '/onboarding' | '/check' | PricingReturn | FeedbackReturn;
+const privateReturnPaths = [...loopPaths, ...adminPaths, ...workspacePaths, '/applications', '/onboarding', '/check', ...pricingPaths, ...feedbackPaths];
 const isPrivateReturn = (value: unknown): value is PrivateReturn => typeof value === 'string' && (privateReturnPaths.includes(value) || isSavedCheckContinuationPath(value) || isApplicationSourcePath(value) || isLocalizedLoopPricingReturn(value));
 
 /** Carry only the workspace's fixed tab, never other query data or fragments. */

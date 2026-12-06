@@ -1,0 +1,4 @@
+/* "Give feedback" in the footer's legal row: a button that reads like its neighbouring links. */
+.jv-footer-bottom nav .jv-footer-feedback { display: inline-flex; align-items: center; min-height: 44px; padding: 0 8px; border: 0; background: none; font: inherit; color: var(--jv-ink-2); text-decoration: none; cursor: pointer; }
+@media (hover: hover) { .jv-footer-bottom nav .jv-footer-feedback:hover { color: var(--jv-ink); text-decoration: underline; text-underline-offset: 3px; } }
+.jv-footer-bottom nav .jv-footer-feedback:focus-visible { outline: 3px solid var(--jv-brand, #215c43); outline-offset: 2px; }

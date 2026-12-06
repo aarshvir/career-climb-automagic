@@ -15,6 +15,7 @@ import MetaPixelPages from '@/components/MetaPixelPages';
 import MetaCommerceReporter from '@/components/MetaCommerceReporter';
 import UkAdsConsent from '@/components/UkAdsConsent';
 import AnalyticsPages from '@/components/AnalyticsPages';
+import SurveyHost from '@/components/SurveyHost';
 import { ContactGate } from '@/components/ContactDetails';
 import SiteShareMetadata from '@/components/SiteShareMetadata';
 import { accountDestination, workspaceReturnPath } from '@/lib/account-return';
@@ -32,6 +33,7 @@ const AudienceLanding = lazyRoute("audience", routeLoaders.audience);
 const CvCheckLanding = lazyRoute("cvCheckLanding", routeLoaders.cvCheckLanding);
 const TruthfulTailoring = lazyRoute("truthfulTailoring", routeLoaders.truthfulTailoring);
 const CvCheck = lazy(() => import("@/pages/CvCheck"));
+const Feedback = lazy(() => import("@/pages/Feedback"));
 const AdminPortal = lazy(() => import("@/pages/admin/AdminPortal"));
 const AdminHome = lazy(() => import("@/pages/admin/home/AdminHome"));
 const MarketingAdmin = lazy(() => import("@/pages/admin/MarketingAdmin"));
@@ -104,6 +106,7 @@ export default function MvpApp() {
                 <MetaPixelPages />
                 <MetaCommerceReporter />
                 <AnalyticsPages />
+                <SurveyHost />
                 <SiteChrome position="header" />
                 <UkAdsConsent />
                 <div id="main-content" tabIndex={-1} className="outline-none">
@@ -122,6 +125,7 @@ export default function MvpApp() {
                     <Route path="/onboarding" element={<LoopOnboarding />} />
                     <Route path="/loop" element={<ProtectedJobLoop />} />
                     <Route path="/job-loop" element={<JobLoopOverview />} />
+                    <Route path="/feedback" element={<Feedback />} />
                     <Route path="/guides" element={<CareerGuides />} />
                     <Route path="/guides/:slug" element={<CareerGuideArticle />} />
                     <Route path="/walkthroughs" element={<Walkthroughs />} />

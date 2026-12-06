@@ -1,4 +1,5 @@
 import ProductNavigation from '@/components/ProductNavigation';
+import { useCvCheckLimitSurvey } from '@/lib/use-drop-off-surveys';
 import { registerTrackingDraftOwner, trackingDraftAuthority } from '@/lib/tracking-draft-memory';
 import { readApplicationSource } from '@/lib/application-source-selection';
 import { savedCheckContinuationPath } from '@/lib/saved-check-continuation';
@@ -193,6 +194,8 @@ function CvCheckWorkspace() {
   useEffect(() => { setAnswers({}); }, [tailoring?.questions]);
   // The limit notice that should carry a link to passes; any other notice replaces it.
   const [passOfferNotice, setPassOfferNotice] = useState("");
+  // The drop-off questionnaire's cv_check_limit trigger: the allowance notice is on screen and the person leaves without opening the passes.
+  useCvCheckLimitSurvey(!!passOfferNotice && notice === passOfferNotice);
   const [roleTouched, setRoleTouched] = useState(!!initialDraft.jobTitle);
   const autoPreviewKey = useRef('');
   const visibleSteps = [1, 5, 6];
