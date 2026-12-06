@@ -3,8 +3,8 @@ import { Link } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import { X } from 'lucide-react';
 import {
-  BUILD_CV_LINK_LABEL, BUILD_CV_LINK_TO, CONTACT_LABEL, IDLE_TITLE, fieldHasFocus, JOB_FAMILIES, PRICE_BANDS, QUESTION, THANKS_TEXT, followUpFor, markDismissed, markSubmitted, newSubmissionId, reasonLabel, reasonOptions, sendFeedback,
-  type FeedbackContext, type FeedbackReason, type JobFamily, type PriceBand,
+  BUILD_CV_LINK_LABEL, BUILD_CV_LINK_TO, CONTACT_LABEL, IDLE_TITLE, buildFeedbackRow, fieldHasFocus, JOB_FAMILIES, PRICE_BANDS, QUESTION, THANKS_TEXT, followUpFor, markDismissed, markSubmitted, newSubmissionId, reasonLabel, reasonOptions, sendFeedback, sendFeedbackRow,
+  type FeedbackContext, type FeedbackReason, type FeedbackRow, type JobFamily, type PriceBand,
 } from '@/lib/feedback';
 import './DropOffSurvey.css';
 
@@ -25,14 +25,18 @@ export interface DropOffSurveyProps {
 }
 
 type Screen = 'reason' | 'follow' | 'thanks';
-type Status = 'idle' | 'sending' | 'failed';
+/** Where the one answer this card sends is: not sent yet, on the wire, not confirmed (it may have been stored), or definitely refused (nothing was stored). */
+type Phase = 'idle' | 'sending' | 'unconfirmed' | 'rejected';
 
 /**
  * The drop-off questionnaire (design of 6 Dec 2026, corrected after review): one tap for "What stopped you?", then, for some answers, one optional second screen of
  * fixed choices with an unticked "You can email me a reply about this answer". There is no free text. The copy states facts only: it promises no reply and no fix.
  *
- * A write never holds the person: Skip, Send and Close stay available while one is pending, a write that stalls finishes in the background, and an answer that did not
- * send can be sent again with the same `submission_id`, which the table keeps once.
+ * One answer has one identity and one payload. The `submission_id` and the row are made when the person sends (or makes a one-tap answer) and are never rebuilt: from then on
+ * the choices and the contact box are read-only, "Try again" resends exactly that row, and only a response with no error counts as stored. A timeout, a network error or a 5xx
+ * is unconfirmed ("We couldn't confirm this was saved."); a definite refusal means nothing was stored. A write never holds the person: Skip, Close and navigation stay available
+ * throughout and a pending write finishes in the background. The card belongs to the account it was opened for; a parent keys it by user id, and a late result from an old
+ * owner can neither change what a new owner sees nor write under the new account.
  */
 export default function DropOffSurvey({ context, variant, userId, step = null, onFinish, skipLabel = 'Skip', note, compact = false }: DropOffSurveyProps) {
   const [screen, setScreen] = useState<Screen>('reason');
@@ -40,18 +44,18 @@ export default function DropOffSurvey({ context, variant, userId, step = null, o
   const [band, setBand] = useState<PriceBand | null>(null);
   const [family, setFamily] = useState<JobFamily | null>(null);
   const [contact, setContact] = useState(false);
-  const [status, setStatus] = useState<Status>('idle');
+  const [phase, setPhase] = useState<Phase>('idle');
   const [revealed, setRevealed] = useState(!compact);
   const owner = useRef(userId), opener = useRef<HTMLElement | null>(null), sheet = useRef<HTMLDivElement>(null), card = useRef<HTMLElement>(null);
   // Where focus was when the survey opened, so a dialog can give it back (Radix only returns focus to a trigger, and this one has none).
   useLayoutEffect(() => { opener.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null; }, []);
   const finished = useRef(false), mounted = useRef(true), heading = useRef<HTMLHeadingElement>(null), thanks = useRef<HTMLParagraphElement>(null), moved = useRef(false);
-  // The write this card started: the answer's identity (so a retry reuses its id) and whether one is on the wire right now.
-  const attempt = useRef<{ key: string; id: string } | null>(null), live = useRef<string | null>(null), attempted = useRef(false);
+  // The one answer this card sends, frozen with its identity when the person sends it; whether a request for it is on the wire right now; whether it was ever tried.
+  const frozen = useRef<{ row: FeedbackRow } | null>(null), live = useRef(false), attempted = useRef(false);
   const ids = useId();
   const titleId = `${ids}-title`;
   const title = context === 'onboarding_idle' && screen === 'reason' ? IDLE_TITLE : QUESTION;
-  const sending = status === 'sending';
+  const sending = phase === 'sending', locked = phase !== 'idle';
   const samePerson = owner.current === userId;
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const onFinishRef = useRef(onFinish);
@@ -76,19 +80,23 @@ export default function DropOffSurvey({ context, variant, userId, step = null, o
     if (revealed && !(fieldHasFocus() && !(sheet.current ?? card.current)?.contains(document.activeElement))) heading.current?.focus();
   }, [revealed]);
 
-  /** Sends one answer. The same answer again (a retry, or a second tap on Send while it is pending) uses the same id, and a second tap while it is pending sends nothing. */
-  function send(choice: FeedbackReason, extras: { band?: PriceBand | null; family?: JobFamily | null; contact?: boolean } = {}) {
-    if (!samePerson) return;
-    const key = JSON.stringify([choice, extras.band ?? null, extras.family ?? null, extras.contact === true]);
-    if (live.current === key) return;
-    const id = attempt.current?.key === key ? attempt.current.id : newSubmissionId();
-    attempt.current = { key, id }; live.current = key; attempted.current = true;
-    setStatus('sending');
-    void sendFeedback({ context, step, outcome: 'submitted', reason: choice, priceBand: extras.band, jobFamily: extras.family, contactOk: extras.contact, submissionId: id }, { userId }).then(ok => {
-      if (live.current === key) live.current = null;
-      if (ok) markSubmitted(userId, context);
+  /** Makes the one identity and the one payload of this answer, the moment the person sends it, and sends it. Called once: the answer is never rebuilt. */
+  function sendAnswer(choice: FeedbackReason, extras: { band?: PriceBand | null; family?: JobFamily | null; contact?: boolean } = {}) {
+    if (!samePerson || frozen.current) return;
+    frozen.current = { row: buildFeedbackRow({ context, step, outcome: 'submitted', reason: choice, priceBand: extras.band, jobFamily: extras.family, contactOk: extras.contact }, newSubmissionId()) };
+    attempted.current = true;
+    transmit();
+  }
+  /** Sends the frozen row, again exactly as it was if this is a retry. A second tap while a request is on the wire sends nothing. */
+  function transmit() {
+    const answer = frozen.current;
+    if (!answer || live.current) return;
+    live.current = true; setPhase('sending');
+    void sendFeedbackRow(answer.row, { userId }).then(result => {
+      live.current = false;
+      if (result === 'stored') markSubmitted(userId, context);
       if (!mounted.current || finished.current) return;
-      if (ok) { setStatus('idle'); setScreen('thanks'); } else setStatus('failed');
+      if (result === 'stored') { setPhase('idle'); setScreen('thanks'); } else setPhase(result);
     });
   }
   /** Close, Esc, a tap outside, or Skip on the first screen: before any answer it is a dismissal; once an answer has been sent (or tried) it only closes. */
@@ -99,14 +107,14 @@ export default function DropOffSurvey({ context, variant, userId, step = null, o
   }
   function choose(code: FeedbackReason) {
     setReason(code);
-    if (followUpFor(code).kind === 'none') send(code); else setScreen('follow');
+    if (followUpFor(code).kind === 'none') sendAnswer(code); else setScreen('follow');
   }
-  /** Skip on the second screen: the reason is sent alone, in the background, and the card closes at once; if a write is already pending or has failed it just closes. */
+  /** Skip on the second screen: the reason is sent alone, in the background, and the card closes at once; if an answer was already sent (or tried) it just closes. */
   function skipFollow() {
     if (finished.current || !reason) return;
-    if (variant === 'page') { if (!attempted.current) send(reason); return; }
-    if (!attempted.current) send(reason);
-    finish(status === 'failed' ? 'dismissed' : 'submitted');
+    if (variant === 'page') { if (!attempted.current) sendAnswer(reason); return; }
+    if (!attempted.current) sendAnswer(reason);
+    finish(phase === 'unconfirmed' || phase === 'rejected' ? 'dismissed' : 'submitted');
   }
   function closeRequested() { if (screen === 'thanks') finish('submitted'); else dismiss(); }
 
@@ -117,8 +125,9 @@ export default function DropOffSurvey({ context, variant, userId, step = null, o
     ? PRICE_BANDS.map(item => ({ code: item.code as string, label: item.label, on: band === item.code, toggle: () => setBand(value => value === item.code ? null : item.code) }))
     : JOB_FAMILIES.map(item => ({ code: item.code as string, label: item.label, on: family === item.code, toggle: () => setFamily(value => value === item.code ? null : item.code) }))) : [];
   const statusLine = <>
-    {sending && <p className="ds-status" role="status">Sending…</p>}
-    {status === 'failed' && <p className="ds-error" role="alert">That did not send. You can try again or skip.</p>}
+    {phase === 'sending' && <p className="ds-status" role="status">Sending…</p>}
+    {phase === 'unconfirmed' && <p className="ds-error" role="alert">We couldn't confirm this was saved. It may have gone through. Try again sends the same answer.</p>}
+    {phase === 'rejected' && <p className="ds-error" role="alert">That was not saved. It was refused, so nothing was stored. You can close this.</p>}
   </>;
   const content: ReactNode = <>
     {screen === 'reason' && !revealed && <div className="ds-actions ds-actions--first">
@@ -127,18 +136,19 @@ export default function DropOffSurvey({ context, variant, userId, step = null, o
     </div>}
     {screen === 'reason' && revealed && <div role="group" aria-labelledby={titleId} className="ds-options">
       {statusLine}
-      {reasonOptions(context).map(option => <button key={option.code} type="button" className="ds-option" disabled={sending} onClick={() => choose(option.code)}>{option.label}</button>)}
+      {phase === 'unconfirmed' && <div className="ds-actions ds-actions--first"><button type="button" className="ds-primary" onClick={transmit}>Try again</button></div>}
+      {reasonOptions(context).map(option => <button key={option.code} type="button" className="ds-option" disabled={locked} aria-pressed={locked ? reason === option.code : undefined} onClick={() => choose(option.code)}>{option.label}</button>)}
       {variant !== 'page' && <div className="ds-actions"><button type="button" className="ds-secondary" onClick={dismiss}>{skipLabel}</button></div>}
     </div>}
-    {screen === 'follow' && reason && follow && <form className="ds-follow" onSubmit={event => { event.preventDefault(); send(reason, { band, family, contact }); }}>
+    {screen === 'follow' && reason && follow && <form className="ds-follow" onSubmit={event => { event.preventDefault(); if (!frozen.current) sendAnswer(reason, { band, family, contact }); else if (phase === 'unconfirmed') transmit(); }}>
       <p className="ds-picked">{reasonLabel(reason, context)}</p>
       {follow.kind === 'chips' && <fieldset className="ds-field ds-chips"><legend>{follow.prompt} <span className="ds-optional">(optional)</span></legend>
-        <div>{chips.map(item => <button key={item.code} type="button" className="ds-chip" aria-pressed={item.on} disabled={sending} onClick={item.toggle}>{item.label}</button>)}</div>
+        <div>{chips.map(item => <button key={item.code} type="button" className="ds-chip" aria-pressed={item.on} disabled={locked} onClick={item.toggle}>{item.label}</button>)}</div>
       </fieldset>}
-      <label className="ds-contact"><input type="checkbox" checked={contact} disabled={sending} onChange={event => setContact(event.target.checked)} /> <span>{CONTACT_LABEL}</span></label>
+      <label className="ds-contact"><input type="checkbox" checked={contact} disabled={locked} onChange={event => setContact(event.target.checked)} /> <span>{CONTACT_LABEL}</span></label>
       {statusLine}
       <div className="ds-actions">
-        <button type="submit" className="ds-primary">Send</button>
+        {phase !== 'rejected' && <button type="submit" className="ds-primary">{phase === 'unconfirmed' ? 'Try again' : 'Send'}</button>}
         <button type="button" className="ds-secondary" onClick={skipFollow}>Skip</button>
       </div>
     </form>}

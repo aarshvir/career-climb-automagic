@@ -282,45 +282,184 @@ describe('a pending or stalled write never holds the person', () => {
     await act(async () => { release({ error: null }); });
     await waitFor(() => expect(isSuppressed('owner-a', 'onboarding_leave', Date.now() + 20 * DAY)).toBe(true));
   });
-  it('says plainly that it did not send after the time limit, then a retry sends the same submission id, and a duplicate counts as stored', async () => {
-    vi.useFakeTimers();
-    const rows: string[] = [];
-    mock.insert.mockImplementation((row: { submission_id: string }) => { rows.push(row.submission_id); return rows.length === 1 ? new Promise(() => undefined) : Promise.resolve({ error: { code: '23505', message: 'duplicate key' } }); });
-    show({ variant: 'inline' });
-    choose("I don't have my CV with me right now");
-    expect(screen.getByRole('status')).toHaveTextContent('Sending…');
-    await act(async () => { await vi.advanceTimersByTimeAsync(6100); });
-    expect(screen.getByRole('alert')).toHaveTextContent('That did not send. You can try again or skip.');
-    expect(screen.queryByText(THANKS)).not.toBeInTheDocument();
-    choose("I don't have my CV with me right now");
-    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
-    expect(screen.getByText(THANKS)).toBeInTheDocument();
-    expect(rows).toHaveLength(2);
-    expect(rows[1]).toBe(rows[0]);
-  });
-  it('a failed send is said plainly, can be tried again with the same id, and a different answer gets a new id', async () => {
-    mock.insert.mockResolvedValue({ error: { message: 'FEEDBACK_RATE_LIMIT' } });
-    show({ variant: 'inline' });
-    choose("I don't have my CV with me right now");
-    expect(await screen.findByRole('alert')).toHaveTextContent('That did not send. You can try again or skip.');
-    expect(screen.queryByText(THANKS)).not.toBeInTheDocument();
-    choose("I'm not job hunting right now / just looking");
-    await waitFor(() => expect(stored()).toHaveLength(2));
-    mock.insert.mockResolvedValue({ error: null });
-    choose("I'm not job hunting right now / just looking");
-    await screen.findByText(THANKS);
-    expect(stored()).toHaveLength(3);
-    expect(stored()[1].submission_id).not.toBe(stored()[0].submission_id);
-    expect(stored()[2].submission_id).toBe(stored()[1].submission_id);
-    expect(isSuppressed('owner-a', 'onboarding_leave', Date.now() + 20 * DAY)).toBe(true);
-  });
   it('after a failed send, closing does not write a contradicting dismissal', async () => {
-    mock.insert.mockResolvedValue({ error: { message: 'offline' } });
+    mock.insert.mockResolvedValue({ error: { message: 'offline' }, status: 0 });
     const { onFinish } = show({ variant: 'inline' });
     choose("I don't have my CV with me right now");
     await screen.findByRole('alert');
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(onFinish).toHaveBeenCalledTimes(1);
+    expect(stored()).toHaveLength(1);
+  });
+});
+
+/** The table as the migration makes it: an exact retry of a stored answer is skipped without an error; another field, or another owner's id, is a conflict; 10 new answers a day. */
+function fakeTable(existing = 0) {
+  const rows = new Map<string, Record<string, unknown>>();
+  for (let index = 0; index < existing; index += 1) rows.set(`seed-${index}`, { submission_id: `seed-${index}` });
+  const FIELDS = ['context', 'step', 'outcome', 'reason', 'price_band', 'job_family', 'contact_ok'];
+  const receive = (row: Record<string, unknown>) => {
+    const found = rows.get(row.submission_id as string);
+    if (found) return FIELDS.every(key => found[key] === row[key]) ? { error: null } : { error: { code: 'P0001', message: 'FEEDBACK_SUBMISSION_CONFLICT' }, status: 400 };
+    if (rows.size >= 10) return { error: { code: 'P0001', message: 'FEEDBACK_RATE_LIMIT' }, status: 400 };
+    rows.set(row.submission_id as string, structuredClone(row));
+    return { error: null };
+  };
+  const mine = () => [...rows.values()].filter(row => !String(row.submission_id).startsWith('seed-'));
+  return { rows, receive, mine };
+}
+const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+const priceWithContact = () => { choose('It costs more than I want to pay'); choose('Up to $5'); fireEvent.click(screen.getByRole('checkbox')); };
+
+describe('one answer has one identity and one payload', () => {
+  it('freezes the answer when it is sent: the chips and the contact box become read-only, and a second tap on Send sends nothing', async () => {
+    mock.insert.mockReturnValue(new Promise(() => undefined));
+    show({ variant: 'inline', context: 'pricing_leave', step: '/pricing' });
+    priceWithContact();
+    choose('Send');
+    await waitFor(() => expect(stored()).toHaveLength(1));
+    expect(screen.getByRole('checkbox')).toBeDisabled();
+    expect(screen.getByRole('checkbox')).toBeChecked();
+    for (const chip of screen.getAllByRole('button', { name: /Only free|Up to \$5|\$9-19 once|\$29\+\/month/ })) expect(chip).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Up to $5' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('checkbox')); fireEvent.click(screen.getByRole('button', { name: 'Only free' })); choose('Send');
+    await act(async () => { await Promise.resolve(); });
+    expect(stored()).toHaveLength(1);
+    expect(last()).toMatchObject({ reason: 'price', price_band: 'up_to_5', contact_ok: true });
+    expect(screen.getByRole('button', { name: 'Skip' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeEnabled();
+  });
+  it('a one-tap answer is frozen too: the options are read-only while it is pending', async () => {
+    mock.insert.mockReturnValue(new Promise(() => undefined));
+    show({ variant: 'inline' });
+    choose("I don't have my CV with me right now");
+    for (const option of document.querySelectorAll('.ds-option')) expect(option).toBeDisabled();
+    expect(screen.getByRole('button', { name: "I don't have my CV with me right now" })).toHaveAttribute('aria-pressed', 'true');
+  });
+  it('says it could not confirm the save after the time limit, offers "Try again", and resends exactly the same row (the acknowledgement was lost; the row had landed)', async () => {
+    vi.useFakeTimers();
+    const table = fakeTable(); const requests: Array<Record<string, unknown>> = [];
+    let held = true;
+    mock.insert.mockImplementation(async (row: Record<string, unknown>) => { requests.push(structuredClone(row)); const answer = table.receive(row); if (requests.length === 1) await new Promise<void>(resolve => { const timer = setInterval(() => { if (!held) { clearInterval(timer); resolve(); } }, 50); }); return answer; });
+    show({ variant: 'inline', context: 'pricing_leave', step: '/pricing' });
+    priceWithContact(); choose('Send');
+    await advance(10);
+    expect(screen.getByRole('status')).toHaveTextContent('Sending…');
+    await advance(6100);
+    expect(screen.getByRole('alert')).toHaveTextContent("We couldn't confirm this was saved.");
+    expect(screen.queryByText(THANKS)).not.toBeInTheDocument();
+    expect(screen.getByRole('checkbox')).toBeDisabled();   // the person cannot change the answer that may be stored
+    expect(screen.getByRole('checkbox')).toBeChecked();
+    expect(screen.queryByRole('button', { name: 'Send' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Skip' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeEnabled();
+    choose('Try again'); await advance(10);
+    expect(screen.getByText(THANKS)).toBeInTheDocument();
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual(requests[0]);
+    expect(table.mine()).toHaveLength(1);
+    expect(table.mine()[0]).toMatchObject({ contact_ok: true, price_band: 'up_to_5', reason: 'price' });
+    held = false; await advance(100);
+    expect(table.mine()).toHaveLength(1);
+    expect(isSuppressed('owner-a', 'pricing_leave', Date.now() + 20 * DAY)).toBe(true);
+  });
+  it('arrival order two: the first request never lands before the retry, which stores the row; the first then arrives late and is replayed, so one row remains', async () => {
+    vi.useFakeTimers();
+    const table = fakeTable(); const requests: Array<Record<string, unknown>> = [];
+    let late: (() => void) | null = null;
+    mock.insert.mockImplementation(async (row: Record<string, unknown>) => {
+      requests.push(structuredClone(row));
+      if (requests.length === 1) { await new Promise<void>(resolve => { late = resolve; }); return table.receive(row); }
+      return table.receive(row);
+    });
+    show({ variant: 'inline', context: 'pricing_leave', step: '/pricing' });
+    priceWithContact(); choose('Send');
+    await advance(6100);
+    expect(screen.getByRole('alert')).toHaveTextContent("We couldn't confirm this was saved.");
+    choose('Try again'); await advance(10);
+    expect(screen.getByText(THANKS)).toBeInTheDocument();
+    expect(table.mine()).toHaveLength(1);
+    (late as unknown as () => void)(); await advance(10);
+    expect(table.mine()).toHaveLength(1);
+    expect(requests[1]).toEqual(requests[0]);
+    expect(table.mine()[0].contact_ok).toBe(true);
+  });
+  it('the tenth answer of the day: a lost acknowledgement and an exact retry succeed at the limit, one row more', async () => {
+    vi.useFakeTimers();
+    const table = fakeTable(9); const requests: Array<Record<string, unknown>> = [];
+    mock.insert.mockImplementation(async (row: Record<string, unknown>) => { requests.push(structuredClone(row)); const answer = table.receive(row); if (requests.length === 1) await new Promise(() => undefined); return answer; });
+    show({ variant: 'inline', context: 'pricing_leave', step: '/pricing' });
+    priceWithContact(); choose('Send');
+    await advance(6100);
+    expect(table.rows.size).toBe(10);
+    choose('Try again'); await advance(10);
+    expect(screen.getByText(THANKS)).toBeInTheDocument();
+    expect(table.rows.size).toBe(10);
+    expect(requests[1]).toEqual(requests[0]);
+  });
+  it('an eleventh distinct answer is a definite refusal: it says nothing was stored, offers no retry, and the person can close', async () => {
+    const table = fakeTable(10);
+    mock.insert.mockImplementation(async (row: Record<string, unknown>) => table.receive(row));
+    const { onFinish } = show({ variant: 'inline', context: 'pricing_leave', step: '/pricing' });
+    priceWithContact(); choose('Send');
+    expect(await screen.findByRole('alert')).toHaveTextContent('That was not saved. It was refused, so nothing was stored. You can close this.');
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Send' })).not.toBeInTheDocument();
+    expect(screen.queryByText(THANKS)).not.toBeInTheDocument();
+    expect(table.mine()).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(onFinish).toHaveBeenCalledTimes(1);
+    expect(stored()).toHaveLength(1);
+  });
+  it('every definite refusal (check, privilege, rate limit, conflict, a duplicate key) is "not saved" with no retry, and is never thanked', async () => {
+    for (const error of [{ code: '23514', message: 'check constraint' }, { code: '42501', message: 'row-level security' }, { code: 'P0001', message: 'FEEDBACK_RATE_LIMIT' }, { code: 'P0001', message: 'FEEDBACK_SUBMISSION_CONFLICT' }, { code: '23505', message: 'Unrelated uniqueness check' }]) {
+      mock.insert.mockReset(); mock.insert.mockResolvedValue({ error, status: 400 });
+      const { unmount } = show({ variant: 'inline' });
+      choose("I don't have my CV with me right now");
+      expect(await screen.findByRole('alert'), error.code + error.message).toHaveTextContent('That was not saved.');
+      expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
+      expect(screen.queryByText(THANKS)).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Close' })).toBeEnabled();
+      expect(isSuppressed('owner-a', 'onboarding_leave', Date.now() + 20 * DAY)).toBe(false);
+      unmount();
+    }
+  });
+  it('a network error, a server error and a throw are unconfirmed: "Try again" resends the identical row and then thanks', async () => {
+    for (const failure of [{ resolved: { error: { message: 'TypeError: Failed to fetch', code: '' }, status: 0 } }, { resolved: { error: { message: 'Bad Gateway', code: '' }, status: 502 } }, { thrown: new Error('offline') }]) {
+      mock.insert.mockReset();
+      const requests: Array<Record<string, unknown>> = [];
+      mock.insert.mockImplementation(async (row: Record<string, unknown>) => { requests.push(structuredClone(row)); if (requests.length === 1) { if ('thrown' in failure) throw failure.thrown; return failure.resolved; } return { error: null }; });
+      const { unmount } = show({ variant: 'inline', context: 'pricing_leave', step: '/pricing' });
+      priceWithContact(); choose('Send');
+      expect(await screen.findByRole('alert')).toHaveTextContent("We couldn't confirm this was saved.");
+      expect(screen.getByRole('checkbox')).toBeDisabled();
+      choose('Try again');
+      await screen.findByText(THANKS);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toEqual(requests[0]);
+      unmount();
+    }
+  });
+  it('a one-tap answer that could not be confirmed is retried with the identical row, and its options stay read-only', async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    mock.insert.mockImplementation(async (row: Record<string, unknown>) => { requests.push(structuredClone(row)); return requests.length === 1 ? { error: { message: 'Bad Gateway' }, status: 502 } : { error: null }; });
+    show({ variant: 'inline' });
+    choose("I'm not job hunting right now / just looking");
+    expect(await screen.findByRole('alert')).toHaveTextContent("We couldn't confirm this was saved.");
+    for (const option of document.querySelectorAll('.ds-option')) expect(option).toBeDisabled();
+    choose('Try again');
+    await screen.findByText(THANKS);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual(requests[0]);
+  });
+  it('Skip and Close stay available throughout and never write a second row; a pending write finishes in the background', async () => {
+    mock.insert.mockResolvedValue({ error: { message: 'Bad Gateway' }, status: 502 });
+    const { onFinish } = show({ variant: 'inline', context: 'pricing_leave' });
+    priceWithContact(); choose('Send');
+    await screen.findByRole('alert');
+    choose('Skip');
+    expect(onFinish).toHaveBeenCalledTimes(1);
+    await act(async () => { await Promise.resolve(); });
     expect(stored()).toHaveLength(1);
   });
 });
@@ -339,7 +478,7 @@ describe('one account only', () => {
     mock.sessionUser = 'owner-b';
     show({ variant: 'inline' });
     choose("I don't have my CV with me right now");
-    expect(await screen.findByRole('alert')).toHaveTextContent('That did not send');
+    expect(await screen.findByRole('alert')).toHaveTextContent('That was not saved.');
     expect(mock.insert).not.toHaveBeenCalled();
     expect(isSuppressed('owner-a', 'onboarding_leave', Date.now() + 20 * DAY)).toBe(false);
   });

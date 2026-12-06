@@ -141,42 +141,95 @@ describe('the table accepts what the client sends and refuses the rest', () => {
   });
 });
 
-describe('a retry stores one answer: the submission id is required and unique', () => {
+describe('a retry is replayed by the table, never accepted on a duplicate-key error', () => {
   const code = async (action: () => Promise<unknown>) => { try { await action(); return null; } catch (error) { return (error as { code?: string }).code ?? 'unknown'; } };
+  const message = async (action: () => Promise<unknown>) => { try { await action(); return ''; } catch (error) { return String((error as Error).message); } };
+  const inserted = async (values: Record<string, unknown>) => Number((await insert(values) as { affectedRows?: number }).affectedRows ?? -1);
+  const priceAnswer = (id: string, over: Record<string, unknown> = {}) => ({ submission_id: id, context: 'pricing_leave', step: '/pricing', reason: 'price', price_band: 'up_to_5', contact_ok: true, ...over });
   it('requires a submission id', async () => {
     await expect(db.query("INSERT INTO public.jobvance_feedback_responses(context,outcome,reason) VALUES('manual','submitted','other')")).rejects.toThrow(/null value in column "submission_id"/);
     await expect(db.query("INSERT INTO public.jobvance_feedback_responses(submission_id,context,outcome,reason) VALUES('not-a-uuid','manual','submitted','other')")).rejects.toThrow(/invalid input syntax for type uuid/);
   });
-  it('refuses a second row with the same id with a unique violation (23505), which the client counts as stored', async () => {
+  it('skips an exact retry from the same person: no error, nothing inserted, one row', async () => {
     const id = randomUUID();
-    await insert({ submission_id: id, reason: 'price', price_band: 'free' });
-    expect(await code(() => insert({ submission_id: id, reason: 'price', price_band: 'free' }))).toBe('23505');
-    expect(await code(() => insert({ submission_id: id, reason: 'other' }))).toBe('23505');
+    expect(await inserted(priceAnswer(id))).toBe(1);
+    expect(await inserted(priceAnswer(id))).toBe(0);
+    expect(await inserted(priceAnswer(id))).toBe(0);
     expect(await asOwnerCount()).toBe(1);
   });
-  it('a delayed first write followed by a retry leaves one row, in either order of arrival', async () => {
-    const id = randomUUID(), late = randomUUID();
-    await insert({ submission_id: id });
-    expect(await code(() => insert({ submission_id: id }))).toBe('23505');
-    // The retry reaches the table first, then the first write that had stalled arrives.
-    await insert({ submission_id: late, context: 'manual', reason: 'other' });
-    expect(await code(() => insert({ submission_id: late, context: 'manual', reason: 'other' }))).toBe('23505');
+  it('treats a retry as exact whatever the browser metadata, but not a different answer field, in either arrival order', async () => {
+    const id = randomUUID();
+    await insert(priceAnswer(id, { app_version: 'v1', session_id: 's1' }));
+    expect(await inserted(priceAnswer(id, { app_version: 'v2', session_id: 's2' }))).toBe(0);
+    // A lost acknowledgement, retried first, then the original write arriving late: the same row either way.
+    const late = randomUUID();
+    expect(await inserted(priceAnswer(late))).toBe(1);   // the retry reaches the table first
+    expect(await inserted(priceAnswer(late))).toBe(0);   // the first write that had stalled arrives afterwards
     expect(await asOwnerCount()).toBe(2);
   });
-  it('answers a retry with the unique violation even for a person who is at the daily limit, and still refuses a new row there', async () => {
-    const first = randomUUID();
-    await insert({ submission_id: first });
-    for (let index = 0; index < 9; index += 1) await insert();
-    expect(await code(() => insert({ submission_id: first }))).toBe('23505');
-    expect(await code(() => insert())).toBe('P0001');
-    expect(await asOwnerCount()).toBe(10);
-  });
-  it('lets a different person never see or store under someone else\'s id', async () => {
+  it('refuses a retry with any changed field as a conflict, and the stored row keeps what it had', async () => {
     const id = randomUUID();
-    await insert({ submission_id: id });
-    await asUser(other);
-    expect(await code(() => insert({ submission_id: id }))).toBe('23505');
+    await insert(priceAnswer(id));
+    const changes: Array<[string, Record<string, unknown>]> = [
+      ['context', { context: 'cv_check_limit' }], ['step', { step: '/check' }], ['step to null', { step: null }], ['outcome', { outcome: 'dismissed', reason: null, price_band: null, contact_ok: false }],
+      ['reason', { reason: 'other', price_band: null }], ['price_band', { price_band: 'free' }], ['price_band to null', { price_band: null }], ['contact_ok', { contact_ok: false }],
+      ['job_family', { reason: 'no_fit_jobs', price_band: null, job_family: 'tech' }],
+    ];
+    for (const [name, over] of changes) expect(await message(() => insert(priceAnswer(id, over))), name).toMatch(/FEEDBACK_SUBMISSION_CONFLICT/);
     expect(await asOwnerCount()).toBe(1);
+    await db.exec('RESET ROLE;');
+    expect((await db.query<{ contact_ok: boolean; price_band: string }>('SELECT contact_ok, price_band FROM public.jobvance_feedback_responses')).rows[0]).toEqual({ contact_ok: true, price_band: 'up_to_5' });
+  });
+  it('treats a dismissal retry the same way: exact is skipped, an answer under the same id is a conflict', async () => {
+    const id = randomUUID();
+    expect(await inserted({ submission_id: id, ...dismissal() })).toBe(1);
+    expect(await inserted({ submission_id: id, ...dismissal() })).toBe(0);
+    await expect(insert({ submission_id: id })).rejects.toThrow(/FEEDBACK_SUBMISSION_CONFLICT/);
+    expect(await asOwnerCount()).toBe(1);
+  });
+  it('refuses the same submission id from another person as a conflict and inserts nothing for them', async () => {
+    const id = randomUUID();
+    await insert(priceAnswer(id));
+    await asUser(other);
+    expect(await message(() => insert(priceAnswer(id)))).toMatch(/FEEDBACK_SUBMISSION_CONFLICT/);
+    expect(await message(() => insert(priceAnswer(id, { contact_ok: false })))).toMatch(/FEEDBACK_SUBMISSION_CONFLICT/);
+    expect(await asOwnerCount()).toBe(1);
+    await db.exec('RESET ROLE;');
+    expect((await db.query<{ user_id: string }>('SELECT user_id FROM public.jobvance_feedback_responses')).rows).toEqual([{ user_id: owner }]);
+    await asUser(owner);
+    expect(await inserted(priceAnswer(id))).toBe(0);   // and the owner's own exact retry still replays
+  });
+  it('stores the tenth answer, replays its exact retry at the limit, and refuses an eleventh distinct answer', async () => {
+    for (let index = 0; index < 9; index += 1) await insert();
+    const tenth = randomUUID();
+    expect(await inserted(priceAnswer(tenth))).toBe(1);
+    expect(await asOwnerCount()).toBe(10);
+    await asUser(owner);
+    expect(await inserted(priceAnswer(tenth))).toBe(0);        // the acknowledgement was lost; the exact retry succeeds
+    expect(await message(() => insert(priceAnswer(tenth, { contact_ok: false })))).toMatch(/FEEDBACK_SUBMISSION_CONFLICT/);   // a changed retry is a conflict, not a rate limit
+    expect(await message(() => insert())).toMatch(/FEEDBACK_RATE_LIMIT/);          // an eleventh distinct answer is refused
+    expect(await message(() => insert(priceAnswer(randomUUID())))).toMatch(/FEEDBACK_RATE_LIMIT/);
+    expect(await asOwnerCount()).toBe(10);
+    await asUser(other);
+    await insert();                                                                 // the limit is per person
+    expect(await asOwnerCount()).toBe(11);
+  });
+  it('keeps the unique constraint as a backstop: with the trigger off a repeated id is a 23505, which the client never treats as stored', async () => {
+    const id = randomUUID();
+    await insert(priceAnswer(id));
+    await db.exec('RESET ROLE; ALTER TABLE public.jobvance_feedback_responses DISABLE TRIGGER jobvance_feedback_rate_limit;');
+    await asUser(owner);
+    expect(await code(() => insert(priceAnswer(id)))).toBe('23505');
+    await db.exec('RESET ROLE; ALTER TABLE public.jobvance_feedback_responses ENABLE TRIGGER jobvance_feedback_rate_limit;');
+    expect(await asOwnerCount()).toBe(1);
+  });
+  it('leaves reads private: the replay is decided by a definer function, and people still cannot select', async () => {
+    const id = randomUUID();
+    await insert(priceAnswer(id));
+    expect(await inserted(priceAnswer(id))).toBe(0);
+    await expect(db.query('SELECT submission_id FROM public.jobvance_feedback_responses')).rejects.toThrow(/permission denied/);
+    await asUser(other);
+    await expect(db.query('SELECT submission_id FROM public.jobvance_feedback_responses')).rejects.toThrow(/permission denied/);
   });
 });
 
@@ -286,6 +339,8 @@ describe('at most 10 rows per person per rolling day', () => {
     expect(fn.prosecdef).toBe(true);
     expect(fn.proconfig).toContain('search_path=""');
     expect(fn.prosrc).toContain('pg_advisory_xact_lock(hashtextextended(NEW.user_id::text, 0))');
+    expect(fn.prosrc).toContain('pg_advisory_xact_lock(hashtextextended(NEW.submission_id::text, 1))');
+    expect(fn.prosrc.indexOf('FEEDBACK_SUBMISSION_CONFLICT')).toBeLessThan(fn.prosrc.indexOf('FEEDBACK_RATE_LIMIT'));   // the replay check runs before the limit
     await asUser(owner);
     await expect(db.query('SELECT public.jobvance_feedback_rate_limit()')).rejects.toThrow(/permission denied/);
   });

@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AFTER_LEAVING_NOTE, CONTACT_LABEL, CONTEXT_REASONS, FEEDBACK_CONTEXTS, FEEDBACK_REASONS, INVITATION_TTL_MS, JOB_FAMILIES, PRICE_BANDS, SHOWN_SUPPRESSION_MS, SUBMITTED_SUPPRESSION_MS, THANKS_TEXT, analyticsSessionId, buildFeedbackRow, canOpenSurvey,
-  claimInvitation, claimSurvey, cleanStep, feedbackRequestInFlight, followUpFor, forgetInvitation, invitationAllowedOn, isSuppressed, latestRunFoundNothing, markDismissed, markSessionSurvey, markShown, markSubmitted, newSubmissionId,
-  noteLocation, offerInvitation, onboardingStepKey, pendingInvitation, previousSessionEndedInOnboarding, reasonLabel, reasonOptions, resetSurveyMemoryForTests, sendFeedback, setSurveysEnabled, surveyBlocker, surveyShownThisSession,
+  claimInvitation, claimSurvey, classifyInsertResult, cleanStep, feedbackRequestInFlight, followUpFor, forgetInvitation, invitationAllowedOn, isSuppressed, latestRunFoundNothing, markDismissed, markSessionSurvey, markShown, markSubmitted, newSubmissionId,
+  noteLocation, offerInvitation, onboardingStepKey, pendingInvitation, previousSessionEndedInOnboarding, reasonLabel, reasonOptions, resetSurveyMemoryForTests, sendFeedback, sendFeedbackRow, setSurveysEnabled, surveyBlocker, surveyShownThisSession,
   type FeedbackClient,
 } from '@/lib/feedback';
 import { resetFeedbackCardForTests } from '@/lib/feedback-card';
@@ -116,44 +116,74 @@ describe('what is stored', () => {
   });
 });
 
-describe('sending', () => {
+describe('sending: one answer, one row, and what counts as stored', () => {
   const client = (result: () => unknown): { client: FeedbackClient; insert: ReturnType<typeof vi.fn> } => {
     const insert = vi.fn(() => result());
     return { client: { from: () => ({ insert }) } as unknown as FeedbackClient, insert };
   };
-  it('inserts one row into the questionnaire table and reports success, never sending user_id or created_at', async () => {
+  const answer = { context: 'manual' as const, outcome: 'submitted' as const, reason: 'price' as const, priceBand: 'up_to_5' as const, contactOk: true };
+  it('inserts one row into the questionnaire table and reports it stored, never sending user_id or created_at', async () => {
     const { client: fake, insert } = client(() => Promise.resolve({ error: null }));
-    expect(await sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other' }, { client: fake })).toBe(true);
+    expect(await sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other' }, { client: fake })).toBe('stored');
     expect(insert).toHaveBeenCalledTimes(1);
     expect(Object.keys(insert.mock.calls[0][0] as object).sort()).toEqual(['app_version', 'contact_ok', 'context', 'job_family', 'outcome', 'price_band', 'reason', 'session_id', 'step', 'submission_id']);
   });
-  it('treats a unique violation on the submission id as "already stored", so a retry after a slow first write is a success', async () => {
-    const id = newSubmissionId();
-    const { client: fake, insert } = client(() => Promise.resolve({ error: { code: '23505', message: 'duplicate key value violates unique constraint' } }));
-    expect(await sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other', submissionId: id }, { client: fake })).toBe(true);
-    expect((insert.mock.calls[0][0] as { submission_id: string }).submission_id).toBe(id);
-    expect(await sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other' }, { client: client(() => Promise.resolve({ error: { code: '42501', message: 'permission denied' } })).client })).toBe(false);
+  it('counts only a response with no error as stored: a duplicate-key error, however it is worded, is not an acknowledgement', async () => {
+    for (const error of [{ code: '23505', message: 'duplicate key value violates unique constraint "jobvance_feedback_submission_id_key"' }, { code: '23505', message: 'unrelated unique constraint' }, { code: '23505' }]) {
+      expect(await sendFeedback(answer, { client: client(() => Promise.resolve({ error, status: 409 })).client }), JSON.stringify(error)).toBe('rejected');
+    }
+    expect(classifyInsertResult({ error: null })).toBe('stored');
+    expect(classifyInsertResult({ error: null, status: 201 })).toBe('stored');
+    expect(classifyInsertResult({ error: undefined })).toBe('stored');
+    expect(classifyInsertResult(undefined)).toBe('unconfirmed');   // no response at all is not an acknowledgement
+    expect(classifyInsertResult(null)).toBe('unconfirmed');
   });
-  it('sends again with the same id after a timeout, so a delayed first write and its retry carry one submission id', async () => {
+  it('tells a definite refusal (nothing stored) from an unconfirmed result (it may have been stored)', () => {
+    const rejected = [
+      { error: { code: '23514', message: 'check constraint' }, status: 400 }, { error: { code: '42501', message: 'new row violates row-level security policy' }, status: 403 },
+      { error: { code: 'P0001', message: 'FEEDBACK_RATE_LIMIT' }, status: 400 }, { error: { code: 'P0001', message: 'FEEDBACK_SUBMISSION_CONFLICT' }, status: 400 },
+      { error: { code: '23505', message: 'duplicate key' }, status: 409 }, { error: { code: '22P02', message: 'invalid input syntax for type uuid' }, status: 400 },
+      { error: { code: 'PGRST301', message: 'JWT expired' }, status: 401 }, { error: { message: 'FEEDBACK_RATE_LIMIT' } }, { error: { message: 'Forbidden' }, status: 403 },
+    ];
+    const unconfirmed = [
+      { error: { message: 'TypeError: Failed to fetch', details: '', hint: '', code: '' }, status: 0 }, { error: { message: 'Bad Gateway', code: '' }, status: 502 }, { error: { message: 'Service Unavailable' }, status: 503 },
+      { error: { code: 'PGRST002', message: 'Could not query the database for the schema cache' } }, { error: { code: 'PGRST003', message: 'Timed out acquiring connection' }, status: 504 },
+      { error: { code: '57014', message: 'canceling statement due to statement timeout' } }, { error: new Error('offline') }, { error: 'something' }, { error: { message: 'unknown failure' } },
+    ];
+    for (const response of rejected) expect(classifyInsertResult(response), JSON.stringify(response)).toBe('rejected');
+    for (const response of unconfirmed) expect(classifyInsertResult(response), JSON.stringify(response)).toBe('unconfirmed');
+  });
+  it('never rejects or throws: a refusal is rejected, a network error, a throw and a stall are unconfirmed', async () => {
+    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: client(() => Promise.resolve({ error: { code: 'P0001', message: 'FEEDBACK_RATE_LIMIT' } })).client })).toBe('rejected');
+    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: client(() => Promise.resolve({ error: { message: 'TypeError: Failed to fetch' }, status: 0 })).client })).toBe('unconfirmed');
+    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: client(() => { throw new Error('offline'); }).client })).toBe('unconfirmed');
     vi.useFakeTimers();
-    const id = newSubmissionId();
-    const seen: string[] = [];
-    let first = true;
-    const slow = { from: () => ({ insert: (row: { submission_id: string }) => { seen.push(row.submission_id); if (first) { first = false; return new Promise(() => undefined); } return Promise.resolve({ error: { code: '23505' } }); } }) } as unknown as FeedbackClient;
-    const one = sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other', submissionId: id }, { client: slow, timeoutMs: 1000 });
+    const pending = sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: client(() => new Promise(() => undefined)).client, timeoutMs: 1000 });
+    expect(feedbackRequestInFlight()).toBe(true);
     await vi.advanceTimersByTimeAsync(1000);
-    expect(await one).toBe(false);
-    expect(await sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other', submissionId: id }, { client: slow, timeoutMs: 1000 })).toBe(true);
-    expect(seen).toEqual([id, id]);
+    expect(await pending).toBe('unconfirmed');
+    expect(feedbackRequestInFlight()).toBe(false);
+  });
+  it('sends the frozen row again exactly as it was after a timeout, and a request that outlives the limit finishes in the background', async () => {
+    vi.useFakeTimers();
+    const row = buildFeedbackRow(answer, newSubmissionId());
+    const seen: unknown[] = [];
+    let first = true;
+    const slow = { from: () => ({ insert: (sent: unknown) => { seen.push(structuredClone(sent)); if (first) { first = false; return new Promise(() => undefined); } return Promise.resolve({ error: null }); } }) } as unknown as FeedbackClient;
+    const one = sendFeedbackRow(row, { client: slow, timeoutMs: 1000 });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await one).toBe('unconfirmed');
+    expect(await sendFeedbackRow(row, { client: slow, timeoutMs: 1000 })).toBe('stored');
+    expect(seen).toEqual([row, row]);
   });
   it('joins a second activation of the same answer while the first is pending: one request', async () => {
-    const id = newSubmissionId();
+    const row = buildFeedbackRow(answer, newSubmissionId());
     let release: (value: { error: null }) => void = () => undefined;
     const { client: fake, insert } = client(() => new Promise(resolve => { release = resolve as typeof release; }));
-    const first = sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other', submissionId: id }, { client: fake });
-    const second = sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other', submissionId: id }, { client: fake });
+    const first = sendFeedbackRow(row, { client: fake });
+    const second = sendFeedbackRow(row, { client: fake });
     release({ error: null });
-    expect(await Promise.all([first, second])).toEqual([true, true]);
+    expect(await Promise.all([first, second])).toEqual(['stored', 'stored']);
     expect(insert).toHaveBeenCalledTimes(1);
   });
   it('sends nothing when the current session belongs to someone else than the person who saw the card', async () => {
@@ -162,22 +192,14 @@ describe('sending', () => {
       return { client: { from: () => ({ insert }), auth: { getSession: () => Promise.resolve({ data: { session: sessionUser ? { user: { id: sessionUser } } : null } }) } } as unknown as FeedbackClient, insert };
     };
     const same = withSession('user-a'), other = withSession('user-b'), none = withSession(null);
-    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: same.client, userId: 'user-a' })).toBe(true);
+    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: same.client, userId: 'user-a' })).toBe('stored');
     expect(same.insert).toHaveBeenCalledTimes(1);
-    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: other.client, userId: 'user-a' })).toBe(false);
-    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: none.client, userId: 'user-a' })).toBe(false);
+    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: other.client, userId: 'user-a' })).toBe('rejected');
+    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: none.client, userId: 'user-a' })).toBe('rejected');
     expect(other.insert).not.toHaveBeenCalled();
     expect(none.insert).not.toHaveBeenCalled();
-  });
-  it('never rejects: a refusal, a throw and a stall all return false', async () => {
-    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: client(() => Promise.resolve({ error: { message: 'FEEDBACK_RATE_LIMIT' } })).client })).toBe(false);
-    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: client(() => { throw new Error('offline'); }).client })).toBe(false);
-    vi.useFakeTimers();
-    const pending = sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: client(() => new Promise(() => undefined)).client, timeoutMs: 1000 });
-    expect(feedbackRequestInFlight()).toBe(true);
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(await pending).toBe(false);
-    expect(feedbackRequestInFlight()).toBe(false);
+    const broken = { from: () => ({ insert: vi.fn() }), auth: { getSession: () => Promise.reject(new Error('offline')) } } as unknown as FeedbackClient;
+    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: broken, userId: 'user-a' })).toBe('unconfirmed');   // nothing was sent, so trying again is safe
   });
 });
 

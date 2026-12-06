@@ -23,7 +23,7 @@ export default function Feedback() {
       </>
       : <>
         <p>One tap, then one optional question.</p>
-        <DropOffSurvey variant="page" context={context} userId={user.id} step="/feedback" />
+        <DropOffSurvey key={user.id} variant="page" context={context} userId={user.id} step="/feedback" />
       </>}
   </main>;
 }

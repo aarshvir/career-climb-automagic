@@ -11,7 +11,8 @@ export * from './feedback-codes';
  *  - never two surveys in one session (one browser tab session); the "manual" context is a person's own request and is exempt from both limits;
  *  - never while a field has focus, a request is in flight or another dialog is open;
  *  - the answer (or a dismissal) is one row in `jobvance_feedback_responses` through the existing Supabase client, with fixed choices only (no free text).
- *    Each deliberate answer carries its own `submission_id`, reused by a retry, and a unique violation on it counts as stored. No analytics event is sent from here.
+ *    One answer has one identity and one payload: the `submission_id` and the row are made when the person sends, and a retry sends exactly that row. Only a response
+ *    with no error counts as stored (the table skips an exact retry without an error and refuses any other reuse of the id). No analytics event is sent from here.
  * Everything is stored per person in this browser only; the server limit (10 rows per person per day) backs it up.
  */
 const BOOK_PREFIX = 'jv_survey_v1:';
@@ -221,44 +222,67 @@ export function buildFeedbackRow(answer: FeedbackAnswer, submissionId: string = 
   };
 }
 
+export interface InsertResponse { error: unknown; status?: number }
 export interface FeedbackClient {
-  from(table: 'jobvance_feedback_responses'): { insert(row: FeedbackRow): PromiseLike<{ error: unknown }> };
+  from(table: 'jobvance_feedback_responses'): { insert(row: FeedbackRow): PromiseLike<InsertResponse> };
   /** When present, the answer is sent only while this session still belongs to the person who saw the card. */
   auth?: { getSession(): PromiseLike<{ data: { session: { user: { id: string } } | null } }> };
 }
 const TIMEOUT_MS = 6000;
-/** Postgres reports a duplicate `submission_id` as 23505: the answer is already stored, which is what a retry wanted. */
-export const isStoredAlready = (error: unknown): boolean => typeof error === 'object' && error !== null && (error as { code?: unknown }).code === '23505';
 
-const pending = new Map<string, Promise<boolean>>();
-async function insertOnce(row: FeedbackRow, client: FeedbackClient, userId: string | undefined): Promise<boolean> {
+/** What a send came to. `stored`: the table acknowledged it (a response with no error). `rejected`: a definite refusal, so nothing was stored. `unconfirmed`: it may or may not have been stored. */
+export type SendResult = 'stored' | 'rejected' | 'unconfirmed';
+/**
+ * Only a response with no error is an acknowledgement; every error, a duplicate-key error (23505) included, is not. A refusal by the database or the gateway (integrity, data,
+ * privilege or raised exceptions, and other 4xx answers) means nothing was stored. A network failure, a server error (5xx, or the connection codes PGRST000 to PGRST003) and anything
+ * that carries no sign of a refusal could have been stored, so they are unconfirmed.
+ */
+export function classifyInsertResult(response: InsertResponse | null | undefined): SendResult {
+  if (!response) return 'unconfirmed';   // no response at all is not an acknowledgement
+  if (!response.error) return 'stored';
+  const error = response.error as { code?: unknown; message?: unknown };
+  const code = typeof error === 'object' && error !== null && typeof error.code === 'string' ? error.code : '';
+  const message = typeof error === 'object' && error !== null && typeof error.message === 'string' ? error.message : '';
+  const status = typeof response.status === 'number' ? response.status : undefined;
+  if (status === 0 || (status !== undefined && status >= 500) || /^PGRST00[0-3]$/.test(code)) return 'unconfirmed';
+  if (/^(22|23|42)[0-9A-Z]{3}$/.test(code) || code === 'P0001' || /^PGRST/.test(code) || /FEEDBACK_(RATE_LIMIT|SUBMISSION_CONFLICT)/.test(message)) return 'rejected';
+  if (status !== undefined && status >= 400) return 'rejected';
+  return 'unconfirmed';
+}
+
+const pending = new Map<string, Promise<SendResult>>();
+async function insertOnce(row: FeedbackRow, client: FeedbackClient, userId: string | undefined): Promise<SendResult> {
   if (userId && client.auth?.getSession) {
-    const { data } = await client.auth.getSession();
-    if (data.session?.user.id !== userId) return false;
+    let owner: string | undefined;
+    try { owner = (await client.auth.getSession()).data.session?.user.id; } catch { return 'unconfirmed'; }   // nothing has been sent yet: trying again is safe
+    if (owner !== userId) return 'rejected';                                                              // the session belongs to someone else now: nothing is sent
   }
-  const { error } = await client.from('jobvance_feedback_responses').insert(row);
-  return !error || isStoredAlready(error);
+  return classifyInsertResult(await client.from('jobvance_feedback_responses').insert(row));
 }
 /**
- * Stores one row. Resolves true when it is stored (a duplicate of the same `submissionId` counts as stored), false on any failure or after the time limit;
- * never rejects and never throws, so nothing waiting on it can be stuck. A call with a `submissionId` that is still pending joins that call (one request for a
- * double activation); a retry after a failure or a timeout sends again with the same id, and the table keeps one row. A write that outlives the time limit
- * finishes in the background. With `userId`, nothing is sent unless the current session is that person's.
+ * Sends exactly this row (the caller made it once, with its `submission_id`, and keeps it for every retry). Never rejects and never throws, so nothing waiting on it can be
+ * stuck. A call for an id that is still pending joins that call (one request for a double activation). A retry after `unconfirmed` sends the same row again; a request that
+ * outlives the time limit finishes in the background. With `userId`, nothing is sent unless the current session is that person's.
  */
-export function sendFeedback(answer: FeedbackAnswer, options: { client?: FeedbackClient; timeoutMs?: number; userId?: string } = {}): Promise<boolean> {
-  if (!isFeedbackContext(answer.context)) return Promise.resolve(false);
-  const id = answer.submissionId && UUID.test(answer.submissionId) ? answer.submissionId : newSubmissionId();
-  const joined = pending.get(id);
+export function sendFeedbackRow(row: FeedbackRow, options: { client?: FeedbackClient; timeoutMs?: number; userId?: string } = {}): Promise<SendResult> {
+  if (!isFeedbackContext(row.context)) return Promise.resolve('rejected');
+  const joined = pending.get(row.submission_id);
   if (joined) return joined;
   const client = options.client ?? (supabase as unknown as FeedbackClient);
   inFlight += 1;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const run: Promise<boolean> = Promise.race([
-    (async () => { try { return await insertOnce(buildFeedbackRow(answer, id), client, options.userId); } catch { return false; } })(),
-    new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), options.timeoutMs ?? TIMEOUT_MS); }),
-  ]).finally(() => { if (timer) clearTimeout(timer); inFlight = Math.max(0, inFlight - 1); if (pending.get(id) === run) pending.delete(id); });
-  pending.set(id, run);
+  const run: Promise<SendResult> = Promise.race([
+    (async (): Promise<SendResult> => { try { return await insertOnce(row, client, options.userId); } catch { return 'unconfirmed'; } })(),
+    new Promise<SendResult>(resolve => { timer = setTimeout(() => resolve('unconfirmed'), options.timeoutMs ?? TIMEOUT_MS); }),
+  ]).finally(() => { if (timer) clearTimeout(timer); inFlight = Math.max(0, inFlight - 1); if (pending.get(row.submission_id) === run) pending.delete(row.submission_id); });
+  pending.set(row.submission_id, run);
   return run;
+}
+/** Builds the row for an answer (or a dismissal) and sends it once. For a retry, keep the row from `buildFeedbackRow` and use `sendFeedbackRow`. */
+export function sendFeedback(answer: FeedbackAnswer, options: { client?: FeedbackClient; timeoutMs?: number; userId?: string } = {}): Promise<SendResult> {
+  if (!isFeedbackContext(answer.context)) return Promise.resolve('rejected');
+  const id = answer.submissionId && UUID.test(answer.submissionId) ? answer.submissionId : newSubmissionId();
+  return sendFeedbackRow(buildFeedbackRow(answer, id), options);
 }
 
 /**

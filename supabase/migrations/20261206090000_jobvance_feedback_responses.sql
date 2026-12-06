@@ -7,7 +7,8 @@ CREATE TABLE public.jobvance_feedback_responses (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   created_at timestamptz NOT NULL DEFAULT now(),
   user_id uuid NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
-  -- Made once in the browser for each deliberate answer or dismissal and reused by a retry, so a slow first write followed by a retry stores one row.
+  -- Made once in the browser when a person sends an answer (or dismisses) and sent unchanged by every retry. The insert trigger below answers an exact repeat
+  -- from the same person without inserting a second row, and refuses any other use of the same id; the unique constraint is only the backstop.
   submission_id uuid NOT NULL,
   context text NOT NULL CHECK (context IN ('onboarding_leave','onboarding_idle','onboarding_return','loop_no_matches','pricing_leave','cv_check_limit','manual')),
   -- An onboarding step key or a page path, never a query string or fragment.
@@ -41,14 +42,33 @@ REVOKE ALL ON public.jobvance_feedback_responses FROM PUBLIC, anon, authenticate
 -- Column-level grant: id, created_at and user_id are always server-set (user_id defaults to the caller).
 GRANT INSERT (submission_id, context, step, outcome, reason, price_band, job_family, contact_ok, app_version, session_id) ON public.jobvance_feedback_responses TO authenticated;
 
--- At most 10 rows per person in any rolling 24 hours, whatever the browser sends. The person's rows are counted by a definer function because
--- the people themselves cannot read the table; the advisory lock makes two concurrent inserts count each other.
+-- Before every insert (a definer function, because the people themselves cannot read the table), under two advisory locks (the person, then the submission id, so
+-- two concurrent inserts see each other):
+--  1. Replay. If a row with this submission_id exists: from the same person with the same context, step, outcome, reason, price_band, job_family and contact_ok, the
+--     insert is an exact retry of an answer that is already stored, and is skipped (RETURN NULL: no error, nothing inserted, the client counts it as stored). Anything
+--     else, another person's id or any different field, raises FEEDBACK_SUBMISSION_CONFLICT. This runs before the limit, so an exact retry of the tenth answer succeeds.
+--  2. Limit. At most 10 new rows per person in any rolling 24 hours, whatever the browser sends.
 CREATE FUNCTION public.jobvance_feedback_rate_limit() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+DECLARE
+  existing public.jobvance_feedback_responses%ROWTYPE;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtextextended(NEW.user_id::text, 0));
-  -- A retry of an answer that is already stored is not a new row: the unique index answers it (23505), also for someone at the daily limit.
-  IF EXISTS (SELECT 1 FROM public.jobvance_feedback_responses r WHERE r.submission_id = NEW.submission_id) THEN RETURN NEW; END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended(NEW.submission_id::text, 1));
+  SELECT * INTO existing FROM public.jobvance_feedback_responses r WHERE r.submission_id = NEW.submission_id;
+  IF FOUND THEN
+    IF existing.user_id = NEW.user_id
+       AND existing.context = NEW.context
+       AND existing.step IS NOT DISTINCT FROM NEW.step
+       AND existing.outcome = NEW.outcome
+       AND existing.reason IS NOT DISTINCT FROM NEW.reason
+       AND existing.price_band IS NOT DISTINCT FROM NEW.price_band
+       AND existing.job_family IS NOT DISTINCT FROM NEW.job_family
+       AND existing.contact_ok = NEW.contact_ok THEN
+      RETURN NULL;
+    END IF;
+    RAISE EXCEPTION 'FEEDBACK_SUBMISSION_CONFLICT';
+  END IF;
   IF (SELECT count(*) FROM public.jobvance_feedback_responses r WHERE r.user_id = NEW.user_id AND r.created_at > now() - interval '24 hours') >= 10 THEN
     RAISE EXCEPTION 'FEEDBACK_RATE_LIMIT';
   END IF;
@@ -58,6 +78,6 @@ REVOKE ALL ON FUNCTION public.jobvance_feedback_rate_limit() FROM PUBLIC, anon, 
 CREATE TRIGGER jobvance_feedback_rate_limit BEFORE INSERT ON public.jobvance_feedback_responses
   FOR EACH ROW EXECUTE FUNCTION public.jobvance_feedback_rate_limit();
 
-COMMENT ON TABLE public.jobvance_feedback_responses IS 'Optional drop-off questionnaire answers and dismissals. Fixed choices only, no free text. Insert-only for signed-in people. Stored with the account and deleted with it (ON DELETE CASCADE).';
+COMMENT ON TABLE public.jobvance_feedback_responses IS 'Optional drop-off questionnaire answers and dismissals. Fixed choices only, no free text. Insert-only for signed-in people. Stored with the account and deleted with it (ON DELETE CASCADE). An exact retry of a stored answer is skipped by the insert trigger; any other reuse of a submission_id is refused.';
 
 COMMIT;
