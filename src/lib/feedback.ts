@@ -1,14 +1,17 @@
 import { supabase } from '@/integrations/supabase/client';
-import { cleanDetail, cleanStep, followUpFor, isFeedbackContext, type FeedbackContext, type FeedbackOutcome, type FeedbackReason, type PriceBand, PRICE_BANDS } from './feedback-codes';
+import { cleanStep, followUpFor, isFeedbackContext, type FeedbackContext, type FeedbackOutcome, type FeedbackReason, type JobFamily, type PriceBand, FEEDBACK_REASONS, JOB_FAMILIES, PRICE_BANDS } from './feedback-codes';
+import { loadedFeedbackCard } from './feedback-card';
 
 export * from './feedback-codes';
 
 /**
- * The drop-off questionnaire's rules (design of 6 Dec 2026), kept in one place:
+ * The drop-off questionnaire's rules (design of 6 Dec 2026, corrected after review), kept in one place:
+ *  - nothing ever intercepts a click or a key: a person who leaves a page leaves at once, and at most the NEXT page offers a card (see "invitation" below);
  *  - a context is asked at most once per person per 14 days after it was shown or dismissed, and not again for 30 days after it was answered;
  *  - never two surveys in one session (one browser tab session); the "manual" context is a person's own request and is exempt from both limits;
- *  - never while a text field has focus, a request is in flight or another dialog is open;
- *  - the answer (or a dismissal) is one row in `jobvance_feedback_responses` through the existing Supabase client. No analytics event is sent from here.
+ *  - never while a field has focus, a request is in flight or another dialog is open;
+ *  - the answer (or a dismissal) is one row in `jobvance_feedback_responses` through the existing Supabase client, with fixed choices only (no free text).
+ *    Each deliberate answer carries its own `submission_id`, reused by a retry, and a unique violation on it counts as stored. No analytics event is sent from here.
  * Everything is stored per person in this browser only; the server limit (10 rows per person per day) backs it up.
  */
 const BOOK_PREFIX = 'jv_survey_v1:';
@@ -48,7 +51,7 @@ export const markDismissed = (userId: string, context: FeedbackContext, now = Da
 export const markSubmitted = (userId: string, context: FeedbackContext, now = Date.now()) => mark(userId, context, { submittedAt: now });
 export const surveyShownThisSession = (): boolean => readItem('session', SESSION_KEY) !== null;
 export const markSessionSurvey = (now = Date.now()) => writeItem('session', SESSION_KEY, String(now));
-export function resetSurveyMemoryForTests() { memory.clear(); inFlight = 0; dialog = null; hostCount = 0; openings = 0; enabled = false; listeners.clear(); lastBreadcrumbs.clear(); tracked.clear(); }
+export function resetSurveyMemoryForTests() { memory.clear(); inFlight = 0; dialog = null; hostCount = 0; openings = 0; enabled = false; listeners.clear(); lastBreadcrumbs.clear(); tracked.clear(); invitation = null; pending.clear(); }
 
 /** Surveys are armed by the app shell (SurveyHost). Pages rendered on their own, as in most tests, never show one. */
 let enabled = false;
@@ -56,7 +59,7 @@ export const setSurveysEnabled = (value: boolean) => { enabled = value; };
 export const surveysEnabled = () => enabled;
 
 let inFlight = 0;
-/** True while a feedback request is on the wire. */
+/** True while a feedback request is on the wire and still inside its time limit. */
 export const feedbackRequestInFlight = () => inFlight > 0;
 
 const TEXT_INPUT_TYPES = new Set(['button', 'submit', 'reset', 'image']);
@@ -96,7 +99,8 @@ export function claimSurvey(input: GateInput): boolean {
   return true;
 }
 
-export interface DialogRequest { userId: string; context: FeedbackContext; step?: string | null; leaveTo?: string }
+/** The manual "Give feedback" dialog: the person's own choice, so it may take focus. Nothing else opens a dialog. */
+export interface DialogRequest { userId: string; context: FeedbackContext; step?: string | null }
 export type OpenDialog = DialogRequest & { seq: number };
 let dialog: OpenDialog | null = null, hostCount = 0, openings = 0;
 const listeners = new Set<() => void>();
@@ -111,6 +115,40 @@ export function openSurveyDialog(request: DialogRequest, busy = false): boolean 
   openings += 1; dialog = { ...request, seq: openings }; emit(); return true;
 }
 export function closeSurveyDialog() { if (!dialog) return; dialog = null; emit(); }
+
+/**
+ * The invitation: when a signed-in person has left an armed page by in-app navigation, the NEXT page may show one voluntary card at the top of its content.
+ * It is only ever remembered in this page's memory (no storage is written for it), it expires after 15 s, and it is offered only when the card's code is already
+ * loaded, so the card appears in the same paint as the page it sits on and fails closed (shows nothing) when the code is missing.
+ */
+export interface Invitation { userId: string; context: FeedbackContext; step: string | null; fromPath: string; at: number }
+export const INVITATION_TTL_MS = 15_000;
+let invitation: Invitation | null = null;
+/** Pages where an invitation never shows: sign-in, the setup itself, the feedback page and administration. */
+const NEVER_ON = /^\/(auth|onboarding|feedback|admin|admin-original|admin2|marketing-admin)(\/|$)/;
+/** Pages that mean "the person carried on" for a context, so no invitation shows there. */
+const CARRIED_ON: Partial<Record<FeedbackContext, RegExp>> = { pricing_leave: /^\/(check|cv-check)(\/|$)/, cv_check_limit: /^\/pricing(\/|$)/ };
+export function invitationAllowedOn(context: FeedbackContext, pathname: string): boolean {
+  return !NEVER_ON.test(pathname) && !CARRIED_ON[context]?.test(pathname);
+}
+/** Remembers that this person left an armed page. False when nothing is kept (not armed by the shell, signed out, suppressed, already asked this session, no loaded card). */
+export function offerInvitation(input: { userId: string; context: FeedbackContext; step: string | null; fromPath: string }, now = Date.now()): boolean {
+  invitation = null;
+  if (!enabled || !isFeedbackContext(input.context) || !input.userId || !loadedFeedbackCard()) return false;
+  if (isSuppressed(input.userId, input.context, now) || surveyShownThisSession()) return false;
+  invitation = { ...input, step: cleanStep(input.step), at: now };
+  return true;
+}
+/** Forgets an invitation made from `fromPath` (a page that mounted again at the same path is not a page that was left); one made from another page is kept. */
+export const forgetInvitation = (fromPath: string) => { if (invitation?.fromPath === fromPath) invitation = null; };
+export const pendingInvitation = (): Invitation | null => invitation;
+/** On the page the person arrived at: the invitation, claimed (it now counts as the one survey of this session), or null. A page is only ever asked once about a leave. */
+export function claimInvitation({ userId, pathname, now = Date.now() }: { userId: string; pathname: string; now?: number }): Invitation | null {
+  const found = invitation; invitation = null;
+  if (!found || found.userId !== userId || found.fromPath === pathname || now - found.at > INVITATION_TTL_MS || now < found.at) return null;
+  if (!invitationAllowedOn(found.context, pathname) || !loadedFeedbackCard()) return null;
+  return claimSurvey({ userId, context: found.context, now }) ? found : null;
+}
 
 /** Where the previous page-load of this browser left the person, so a later session can ask once about a visit that ended inside setup. */
 const CRUMB_PREFIX = 'jv_survey_last_v1:';
@@ -147,45 +185,88 @@ export function appVersion(): string | null {
   return typeof raw === 'string' && /^[\w.+-]{1,40}$/.test(raw) ? raw : null;
 }
 
+/** A fresh random id for one deliberate answer or dismissal. */
+export function newSubmissionId(): string {
+  const api = typeof globalThis.crypto !== 'undefined' ? globalThis.crypto : undefined;
+  if (api?.randomUUID) return api.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (api?.getRandomValues) api.getRandomValues(bytes); else for (let index = 0; index < 16; index += 1) bytes[index] = Math.floor(Math.random() * 256);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40; bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export interface FeedbackAnswer {
   context: FeedbackContext; outcome: FeedbackOutcome; step?: string | null;
-  reason?: FeedbackReason | null; priceBand?: PriceBand | null; detail?: string | null; contactOk?: boolean;
+  reason?: FeedbackReason | null; priceBand?: PriceBand | null; jobFamily?: JobFamily | null; contactOk?: boolean;
+  /** Made once per deliberate answer or dismissal; a retry passes the same one. */
+  submissionId?: string;
 }
 export interface FeedbackRow {
-  context: FeedbackContext; step: string | null; outcome: FeedbackOutcome; reason: FeedbackReason | null; price_band: PriceBand | null;
-  detail: string | null; contact_ok: boolean; app_version: string | null; session_id: string | null;
+  submission_id: string; context: FeedbackContext; step: string | null; outcome: FeedbackOutcome; reason: FeedbackReason | null; price_band: PriceBand | null;
+  job_family: JobFamily | null; contact_ok: boolean; app_version: string | null; session_id: string | null;
 }
-/** The row exactly as inserted: a dismissal carries no answer; the price chip and the text only travel with the reason that asks for them. */
-export function buildFeedbackRow(answer: FeedbackAnswer): FeedbackRow {
-  const submitted = answer.outcome === 'submitted' && !!answer.reason;
+/**
+ * The row exactly as inserted. A dismissal carries no answer and no contact choice; a chip only travels with the reason that asks for it; the contact choice only
+ * with an answer that has a second screen. `user_id` and `created_at` are never sent: the server sets them.
+ */
+export function buildFeedbackRow(answer: FeedbackAnswer, submissionId: string = answer.submissionId ?? newSubmissionId()): FeedbackRow {
+  const submitted = answer.outcome === 'submitted' && !!answer.reason && (FEEDBACK_REASONS as readonly string[]).includes(answer.reason);
   const follow = submitted ? followUpFor(answer.reason as FeedbackReason) : { kind: 'none' as const };
-  const band = follow.kind === 'chips' && PRICE_BANDS.some(item => item.code === answer.priceBand) ? answer.priceBand ?? null : null;
+  const band = follow.kind === 'chips' && follow.field === 'price_band' && PRICE_BANDS.some(item => item.code === answer.priceBand) ? answer.priceBand ?? null : null;
+  const family = follow.kind === 'chips' && follow.field === 'job_family' && JOB_FAMILIES.some(item => item.code === answer.jobFamily) ? answer.jobFamily ?? null : null;
   return {
-    context: answer.context, step: cleanStep(answer.step), outcome: submitted ? 'submitted' : 'dismissed', reason: submitted ? answer.reason ?? null : null, price_band: band,
-    detail: follow.kind === 'text' ? cleanDetail(answer.detail) : null, contact_ok: submitted && follow.kind !== 'none' && answer.contactOk === true,
-    app_version: appVersion(), session_id: analyticsSessionId(),
+    submission_id: submissionId, context: answer.context, step: cleanStep(answer.step), outcome: submitted ? 'submitted' : 'dismissed', reason: submitted ? answer.reason ?? null : null,
+    price_band: band, job_family: family, contact_ok: submitted && follow.kind !== 'none' && answer.contactOk === true, app_version: appVersion(), session_id: analyticsSessionId(),
   };
 }
 
-export interface FeedbackClient { from(table: 'jobvance_feedback_responses'): { insert(row: FeedbackRow): PromiseLike<{ error: unknown }> } }
+export interface FeedbackClient {
+  from(table: 'jobvance_feedback_responses'): { insert(row: FeedbackRow): PromiseLike<{ error: unknown }> };
+  /** When present, the answer is sent only while this session still belongs to the person who saw the card. */
+  auth?: { getSession(): PromiseLike<{ data: { session: { user: { id: string } } | null } }> };
+}
 const TIMEOUT_MS = 6000;
-/** Inserts one row. Resolves true when it was stored; never rejects, so a failure can never block leaving a page. */
-export async function sendFeedback(answer: FeedbackAnswer, options: { client?: FeedbackClient; timeoutMs?: number } = {}): Promise<boolean> {
-  if (!isFeedbackContext(answer.context)) return false;
+/** Postgres reports a duplicate `submission_id` as 23505: the answer is already stored, which is what a retry wanted. */
+export const isStoredAlready = (error: unknown): boolean => typeof error === 'object' && error !== null && (error as { code?: unknown }).code === '23505';
+
+const pending = new Map<string, Promise<boolean>>();
+async function insertOnce(row: FeedbackRow, client: FeedbackClient, userId: string | undefined): Promise<boolean> {
+  if (userId && client.auth?.getSession) {
+    const { data } = await client.auth.getSession();
+    if (data.session?.user.id !== userId) return false;
+  }
+  const { error } = await client.from('jobvance_feedback_responses').insert(row);
+  return !error || isStoredAlready(error);
+}
+/**
+ * Stores one row. Resolves true when it is stored (a duplicate of the same `submissionId` counts as stored), false on any failure or after the time limit;
+ * never rejects and never throws, so nothing waiting on it can be stuck. A call with a `submissionId` that is still pending joins that call (one request for a
+ * double activation); a retry after a failure or a timeout sends again with the same id, and the table keeps one row. A write that outlives the time limit
+ * finishes in the background. With `userId`, nothing is sent unless the current session is that person's.
+ */
+export function sendFeedback(answer: FeedbackAnswer, options: { client?: FeedbackClient; timeoutMs?: number; userId?: string } = {}): Promise<boolean> {
+  if (!isFeedbackContext(answer.context)) return Promise.resolve(false);
+  const id = answer.submissionId && UUID.test(answer.submissionId) ? answer.submissionId : newSubmissionId();
+  const joined = pending.get(id);
+  if (joined) return joined;
   const client = options.client ?? (supabase as unknown as FeedbackClient);
   inFlight += 1;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const result = await Promise.race([
-      Promise.resolve(client.from('jobvance_feedback_responses').insert(buildFeedbackRow(answer))),
-      new Promise<{ error: unknown }>(resolve => { timer = setTimeout(() => resolve({ error: new Error('FEEDBACK_TIMEOUT') }), options.timeoutMs ?? TIMEOUT_MS); }),
-    ]);
-    return !result.error;
-  } catch { return false; } finally { if (timer) clearTimeout(timer); inFlight = Math.max(0, inFlight - 1); }
+  const run: Promise<boolean> = Promise.race([
+    (async () => { try { return await insertOnce(buildFeedbackRow(answer, id), client, options.userId); } catch { return false; } })(),
+    new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), options.timeoutMs ?? TIMEOUT_MS); }),
+  ]).finally(() => { if (timer) clearTimeout(timer); inFlight = Math.max(0, inFlight - 1); if (pending.get(id) === run) pending.delete(id); });
+  pending.set(id, run);
+  return run;
 }
 
-/** The latest run (the first in the list) finished and found no match: the loop_no_matches trigger. */
-export function latestRunFoundNothing(runs: ReadonlyArray<{ status: string; opportunityIds: readonly string[] }> | undefined): boolean {
+/**
+ * The latest run (the first in the list) is the one the loop_no_matches question is about: it finished, found no match, and every source it names was read to the
+ * end. A source that is partial, blocked, not connected or not run counts as unread, and a run that names no source cannot show that none was missed, so none of
+ * those ask.
+ */
+export function latestRunFoundNothing(runs: ReadonlyArray<{ status: string; opportunityIds: readonly string[]; lanes: ReadonlyArray<{ status: string }> }> | undefined): boolean {
   const latest = runs?.[0];
-  return !!latest && latest.status === 'completed' && latest.opportunityIds.length === 0;
+  return !!latest && latest.status === 'completed' && latest.opportunityIds.length === 0 && latest.lanes.length > 0 && latest.lanes.every(lane => lane.status === 'completed');
 }

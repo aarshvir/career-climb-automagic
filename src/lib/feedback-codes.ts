@@ -18,9 +18,25 @@ export const PRICE_BANDS = [
 ] as const;
 export type PriceBand = typeof PRICE_BANDS[number]['code'];
 
-export const DETAIL_MAX = 300;
-export const DETAIL_HINT = "Please don't include personal details.";
-export const CONTACT_LABEL = 'You can email me about this';
+/** The optional "what kind of job?" chips shown after "It didn't find jobs that fit me": stored code and shown wording. */
+export const JOB_FAMILIES = [
+  { code: 'tech', label: 'Tech / IT' },
+  { code: 'sales_marketing', label: 'Sales / marketing' },
+  { code: 'finance', label: 'Finance / accounting' },
+  { code: 'hospitality_retail', label: 'Hospitality / retail' },
+  { code: 'healthcare', label: 'Healthcare' },
+  { code: 'engineering_construction', label: 'Engineering / construction' },
+  { code: 'admin_hr', label: 'Admin / HR' },
+  { code: 'other_family', label: 'Something else' },
+] as const;
+export type JobFamily = typeof JOB_FAMILIES[number]['code'];
+
+/** Offered only on the second screen, unticked. It states what ticking allows and promises nothing. */
+export const CONTACT_LABEL = 'You can email me a reply about this answer';
+export const BUILD_CV_LINK_LABEL = 'How to build a first CV';
+export const BUILD_CV_LINK_TO = '/help#no-cv';
+/** One line under the heading of a card that appears on the page after the one the person left. */
+export const AFTER_LEAVING_NOTE = 'Optional. You can ignore this card.';
 export const THANKS_TEXT = 'Thanks, this goes straight to the team.';
 export const QUESTION = 'What stopped you?';
 export const IDLE_TITLE = "Stuck? Tell us what's missing";
@@ -60,14 +76,16 @@ export function reasonOptions(context: FeedbackContext): Array<{ code: FeedbackR
   return CONTEXT_REASONS[context].map(code => ({ code, label: reasonLabel(code, context) }));
 }
 
-export type FollowUp = { kind: 'none' } | { kind: 'text'; prompt: string; example?: string } | { kind: 'chips'; prompt: string };
-/** The one optional follow-up that depends on the answer. */
+/**
+ * What the second screen shows for an answer: nothing (the answer is sent on the tap), one optional fixed-choice set, or only the contact choice.
+ * There is no free text in this release.
+ */
+export type FollowUp = { kind: 'none' } | { kind: 'contact' } | { kind: 'chips'; field: 'job_family' | 'price_band'; prompt: string };
 export function followUpFor(reason: FeedbackReason): FollowUp {
   switch (reason) {
-    case 'no_fit_jobs': return { kind: 'text', prompt: 'Which job and city were you hoping for?', example: 'Restaurant manager, Dubai' };
-    case 'price': return { kind: 'chips', prompt: 'What would feel fair?' };
-    case 'broken': return { kind: 'text', prompt: 'What went wrong?' };
-    case 'unclear': case 'trust': case 'too_long': case 'other': return { kind: 'text', prompt: 'What would have helped?' };
+    case 'no_fit_jobs': return { kind: 'chips', field: 'job_family', prompt: 'What kind of job were you hoping for?' };
+    case 'price': return { kind: 'chips', field: 'price_band', prompt: 'What would feel fair?' };
+    case 'unclear': case 'trust': case 'too_long': case 'broken': case 'other': return { kind: 'contact' };
     default: return { kind: 'none' };
   }
 }
@@ -81,11 +99,4 @@ export function cleanStep(value: string | null | undefined): string | null {
   if (typeof value !== 'string') return null;
   const base = value.split(/[?#]/)[0].replace(/[\u0000-\u001f\u007f\s]/g, '').slice(0, 120);
   return base || null;
-}
-/** Free text as stored: control characters out, whitespace collapsed, trimmed, at most 300 characters (by code point, so a surrogate pair is never cut). */
-export function cleanDetail(value: string | null | undefined): string | null {
-  if (typeof value !== 'string') return null;
-  const flat = value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
-  const capped = Array.from(flat).slice(0, DETAIL_MAX).join('').trim();
-  return capped || null;
 }

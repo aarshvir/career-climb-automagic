@@ -1,82 +1,61 @@
-import { useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
-import { canOpenSurvey, claimSurvey, openSurveyDialog, surveyBlocker, type FeedbackContext, type SurveyBlocker } from '@/lib/feedback';
+import { claimSurvey, forgetInvitation, offerInvitation, surveyBlocker, type FeedbackContext, type SurveyBlocker } from '@/lib/feedback';
+import { warmFeedbackCard } from '@/lib/feedback-card';
+
+/** The layout phase in a browser (so an invitation exists before the next page's first paint); nothing on a server, where there is no page to leave. */
+const useLayoutPhase = typeof window === 'undefined' ? useEffect : useLayoutEffect;
 
 /**
- * The triggers of the drop-off questionnaire (design of 6 Dec 2026). The app uses a plain BrowserRouter, which has no navigation blocker, so "about to leave" is read
- * from a click on an in-app link, caught before the router sees it: the survey sheet opens first and the original destination is continued to afterwards.
- * Signed-in people only; every trigger goes through the shared gate in `@/lib/feedback` (suppression, one per session, no open field, no request in flight, no other dialog).
+ * The triggers of the drop-off questionnaire (design of 6 Dec 2026, corrected after review). Nothing here intercepts, delays or redirects a click or a key: a person who
+ * follows a link, uses the Back button or the browser's own history leaves at once. "Left an armed page" is read when the page unmounts; the only consequence is that
+ * the NEXT page may show one voluntary card (see `LeaveInvitation`). Signed-in people only; every question goes through the shared gate in `@/lib/feedback`.
  */
-export const FINE_POINTER = '(hover: hover) and (pointer: fine)';
 
-/** Where an in-app link goes (path, query and fragment), or null for anything the questionnaire never intercepts: other sites, new tabs, downloads, mail links, same-page links. */
-export function internalDestination(anchor: HTMLAnchorElement): string | null {
-  const raw = anchor.getAttribute('href');
-  if (!raw || raw.startsWith('#') || /^(mailto|tel|javascript):/i.test(raw)) return null;
-  if (anchor.target && anchor.target !== '_self') return null;
-  if (anchor.hasAttribute('download') || /\bexternal\b/.test(anchor.getAttribute('rel') ?? '')) return null;
-  let url: URL;
-  try { url = new URL(anchor.href, window.location.href); } catch { return null; }
-  if (url.origin !== window.location.origin) return null;
-  if (url.pathname === window.location.pathname && url.search === window.location.search) return null;
-  return `${url.pathname}${url.search}${url.hash}`;
-}
-
-export interface LeaveSurveyOptions {
+export interface ArmedPageOptions {
   context: FeedbackContext;
-  /** The page may offer this survey right now (e.g. onboarding with no saved setup). */
+  /** The page may lead to this question right now (e.g. onboarding with no saved setup). */
   armed: boolean;
   /** The onboarding step key or the page path to store with the answer. */
   step: () => string | null;
-  isBusy?: () => boolean;
-  /** True for a click that is the person choosing (a plan, a pass, the passes link): the page is then settled and never asks. */
+  /** True for a click that is the person choosing (a plan, a pass): the page is then settled and never leads to the question. A passive observer: the click is never touched. */
   isChoice?: (target: Element) => boolean;
-  /** The survey can only open once the page has been open this long (pricing: 15 s). */
+  /** The page is settled by its own state (a purchase is under way). */
+  settled?: boolean;
+  /** Leaving counts only when the page has been open this long (pricing: 15 s). */
   minPageMs?: number;
-  /** Desktop only: the pointer leaving the top of the window after this long on the page also opens it. Omit for none. */
-  topExitAfterMs?: number;
 }
 
-/** Asks once, when the person clicks an in-app link out of the page (or, on a desktop, moves the pointer out of the top of the window). */
-export function useLeaveSurvey(options: LeaveSurveyOptions) {
+/**
+ * Marks the page as one whose abandonment is worth one question. While it is armed and the person is signed in, the question's card code is fetched ahead of time;
+ * when the page goes away (an in-app navigation, Back, a link) while still armed, an invitation is remembered in memory for the next page. It runs in the layout phase of
+ * the same commit that removes the page, so the next page can show the card in its very first paint.
+ */
+export function useArmedPage(options: ArmedPageOptions) {
   const { user } = useAuth();
-  const navigate = useNavigate();
-  const latest = useRef(options);
-  latest.current = options;
+  const { pathname } = useLocation();
   const userId = user?.id;
+  const latest = useRef({ ...options, userId, pathname });
+  const mountedAt = useRef(Date.now()), mountedPath = useRef(pathname);
+  const chosen = useRef(false);
+  const observes = !!options.isChoice;
+  useLayoutPhase(() => { latest.current = { ...options, userId, pathname }; });
+  // Only when this page mounts: an invitation from this same path is an earlier copy of this page, not a page that was left.
+  useLayoutPhase(() => { forgetInvitation(mountedPath.current); }, []);
+  useEffect(() => { if (options.settled) chosen.current = true; }, [options.settled]);
+  useEffect(() => { if (options.armed && userId) warmFeedbackCard(); }, [options.armed, userId]);
   useEffect(() => {
-    if (!options.armed || !userId) return;
-    const mountedAt = Date.now();
-    let settled = false, offered = false;
-    const pageMs = () => Date.now() - mountedAt;
-    const onClick = (event: MouseEvent) => {
-      const now = latest.current, target = event.target instanceof Element ? event.target : null;
-      if (!target) return;
-      if (now.isChoice?.(target)) { settled = true; return; }
-      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-      const anchor = target.closest('a[href]') as HTMLAnchorElement | null;
-      if (!anchor || settled || offered || pageMs() < (now.minPageMs ?? 0)) return;
-      const to = internalDestination(anchor);
-      if (!to) return;
-      const busy = now.isBusy?.() ?? false;
-      if (!canOpenSurvey({ userId, context: now.context, busy })) return;
-      event.preventDefault(); event.stopPropagation();
-      offered = true;
-      if (!openSurveyDialog({ userId, context: now.context, step: now.step(), leaveTo: to }, busy)) { offered = false; navigate(to); }
-    };
-    const onOut = (event: MouseEvent) => {
-      const now = latest.current;
-      if (now.topExitAfterMs === undefined || event.relatedTarget !== null || event.clientY > 0 || settled || offered || pageMs() < now.topExitAfterMs) return;
-      if (typeof window.matchMedia !== 'function' || !window.matchMedia(FINE_POINTER).matches) return;
-      const busy = now.isBusy?.() ?? false;
-      if (!canOpenSurvey({ userId, context: now.context, busy })) return;
-      offered = openSurveyDialog({ userId, context: now.context, step: now.step() }, busy);
-    };
-    document.addEventListener('click', onClick, true);
-    document.addEventListener('mouseout', onOut);
-    return () => { document.removeEventListener('click', onClick, true); document.removeEventListener('mouseout', onOut); };
-  }, [options.armed, userId, navigate]);
+    if (!observes) return;
+    const onClick = (event: MouseEvent) => { if (event.target instanceof Element && latest.current.isChoice?.(event.target)) chosen.current = true; };
+    document.addEventListener('click', onClick, { passive: true });
+    return () => document.removeEventListener('click', onClick);
+  }, [observes]);
+  useLayoutPhase(() => () => {
+    const now = latest.current;
+    if (!now.armed || !now.userId || chosen.current || now.settled || Date.now() - mountedAt.current < (now.minPageMs ?? 0)) return;
+    offerInvitation({ userId: now.userId, context: now.context, step: now.step(), fromPath: now.pathname });
+  }, []);
 }
 
 const ACTIVITY = ['keydown', 'input', 'pointerdown', 'click', 'scroll', 'wheel', 'touchstart', 'touchmove'] as const;
@@ -120,9 +99,9 @@ export function isPricingChoice(target: Element): boolean {
   if (!anchor) return false;
   try { return CHOICE_PATH.test(new URL(anchor.href, window.location.href).pathname); } catch { return false; }
 }
-/** After 15 s on /pricing: an in-app link away, or on a desktop the pointer leaving the top of the window, with no plan or pass chosen. */
+/** After 15 s on /pricing, leaving without choosing a plan or pass (and with no purchase under way) leads to one question on the next page. */
 export function usePricingLeaveSurvey(busy: boolean) {
-  useLeaveSurvey({ context: 'pricing_leave', armed: true, step: () => '/pricing', isBusy: () => busy, isChoice: isPricingChoice, minPageMs: 15_000, topExitAfterMs: 15_000 });
+  useArmedPage({ context: 'pricing_leave', armed: true, step: () => '/pricing', settled: busy, isChoice: isPricingChoice, minPageMs: 15_000 });
 }
 
 /** A link to the pricing page (the passes) is "opening the passes". */
@@ -132,7 +111,7 @@ export function opensPasses(target: Element): boolean {
   if (!anchor) return false;
   try { return /^\/pricing(\/|$)/.test(new URL(anchor.href, window.location.href).pathname); } catch { return false; }
 }
-/** On /check, once the free-allowance notice has been shown: leaving by an in-app link without opening the passes. */
+/** On /check, once the free-allowance notice has been shown: leaving without opening the passes leads to one question on the next page. */
 export function useCvCheckLimitSurvey(noticeShown: boolean) {
-  useLeaveSurvey({ context: 'cv_check_limit', armed: noticeShown, step: () => '/check', isChoice: opensPasses });
+  useArmedPage({ context: 'cv_check_limit', armed: noticeShown, step: () => '/check', isChoice: opensPasses });
 }

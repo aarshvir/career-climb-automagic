@@ -16,6 +16,7 @@ import MetaCommerceReporter from '@/components/MetaCommerceReporter';
 import UkAdsConsent from '@/components/UkAdsConsent';
 import AnalyticsPages from '@/components/AnalyticsPages';
 import SurveyHost from '@/components/SurveyHost';
+import LeaveInvitation from '@/components/LeaveInvitation';
 import { ContactGate } from '@/components/ContactDetails';
 import SiteShareMetadata from '@/components/SiteShareMetadata';
 import { accountDestination, workspaceReturnPath } from '@/lib/account-return';
@@ -110,6 +111,7 @@ export default function MvpApp() {
                 <SiteChrome position="header" />
                 <UkAdsConsent />
                 <div id="main-content" tabIndex={-1} className="outline-none">
+                <LeaveInvitation />
                 <Suspense
                   fallback={
                     <div className="jv-loading" role="status"><div className="jv-loading-line" aria-hidden="true" /><p>Opening your next step…</p><div className="jv-loading-line" aria-hidden="true" /><div className="jv-loading-line" aria-hidden="true" /></div>

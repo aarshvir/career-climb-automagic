@@ -4,16 +4,18 @@ import { readFileSync } from 'node:fs';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import DropOffSurvey, { type DropOffSurveyProps } from '@/components/DropOffSurvey';
-import { isSuppressed, resetSurveyMemoryForTests } from '@/lib/feedback';
+import { FEEDBACK_REASONS, JOB_FAMILIES, isSuppressed, reasonLabel, resetSurveyMemoryForTests } from '@/lib/feedback';
 
 /**
- * The questionnaire itself (design of 6 Dec 2026): two screens, the unticked contact box, the thank-you with its two links, dismissals stored as rows, real dialog semantics
- * and focus handling. All data is fictional and the Supabase client is a recorder: nothing leaves the test.
+ * The questionnaire itself (design of 6 Dec 2026, corrected after review): fixed choices only, a second screen for some answers, the unticked contact box, the
+ * thank-you with its links, dismissals stored as blank rows, and writes that never hold the person. All data is fictional and the Supabase client is a recorder:
+ * nothing leaves the test.
  */
 vi.unmock('react-router-dom');
-const mock = vi.hoisted(() => ({ insert: vi.fn() }));
-vi.mock('@/integrations/supabase/client', () => ({ supabase: { from: () => ({ insert: mock.insert }) } }));
+const mock = vi.hoisted(() => ({ insert: vi.fn(), sessionUser: 'owner-a' as string | null }));
+vi.mock('@/integrations/supabase/client', () => ({ supabase: { from: () => ({ insert: mock.insert }), auth: { getSession: () => Promise.resolve({ data: { session: mock.sessionUser ? { user: { id: mock.sessionUser } } : null } }) } } }));
 
+const DAY = 86_400_000;
 const stored = () => mock.insert.mock.calls.map(call => call[0] as Record<string, unknown>);
 const last = () => stored()[stored().length - 1];
 function show(props: Partial<DropOffSurveyProps> = {}) {
@@ -22,7 +24,8 @@ function show(props: Partial<DropOffSurveyProps> = {}) {
   return { onFinish, ...view };
 }
 const choose = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }));
-beforeEach(() => { window.localStorage.clear(); window.sessionStorage.clear(); resetSurveyMemoryForTests(); mock.insert.mockReset(); mock.insert.mockResolvedValue({ error: null }); });
+const THANKS = 'Thanks, this goes straight to the team.';
+beforeEach(() => { window.localStorage.clear(); window.sessionStorage.clear(); resetSurveyMemoryForTests(); mock.insert.mockReset(); mock.insert.mockResolvedValue({ error: null }); mock.sessionUser = 'owner-a'; });
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe('screen 1: what stopped you?', () => {
@@ -46,86 +49,125 @@ describe('screen 1: what stopped you?', () => {
     show({ context: 'pricing_leave', variant: 'inline' });
     expect(screen.getAllByRole('button').map(button => button.getAttribute('aria-label') ?? button.textContent)).toEqual(['Close', 'It costs more than I want to pay', "I'm not sure what it does for me", "It didn't find jobs that fit me", "I'm not job hunting right now / just looking", 'Something else', 'Skip']);
   });
+  it('shows the one-line note only on the card that appears on a page the person did not ask for', () => {
+    show({ variant: 'inline', note: 'Optional. You can ignore this card.' });
+    expect(screen.getByText('Optional. You can ignore this card.')).toBeInTheDocument();
+    cleanup();
+    show({ variant: 'inline' });
+    expect(screen.queryByText(/ignore this/)).not.toBeInTheDocument();
+  });
 });
 
-describe('screen 2: one optional follow-up', () => {
-  it('asks a text question with the hint, a 300-character limit and an unticked contact box, and sends with it empty', async () => {
+describe('screen 2: fixed choices only', () => {
+  it('has no free-text field on any screen for any answer', async () => {
+    for (const reason of FEEDBACK_REASONS) {
+      const { unmount } = show({ context: 'manual', variant: 'inline' });
+      choose(reasonLabel(reason, 'manual'));
+      await waitFor(() => expect(screen.getByRole('heading')).toBeInTheDocument());
+      expect(screen.queryAllByRole('textbox'), reason).toHaveLength(0);
+      expect(document.querySelector('textarea, input[type="text"], input:not([type])'), reason).toBeNull();
+      unmount(); mock.insert.mockClear();
+    }
+  });
+  it('"no fit" asks the eight optional job-family chips and the unticked contact choice, and sends with neither', async () => {
     const { onFinish } = show();
-    choose("I'm not sure what it does for me");
-    const field = await screen.findByLabelText('What would have helped?');
-    expect(field).toHaveAttribute('maxlength', '300');
-    expect(field).toHaveAccessibleDescription("Please don't include personal details.");
-    const contact = screen.getByRole('checkbox', { name: 'You can email me about this' });
-    expect(contact).not.toBeChecked();
+    choose("I don't think it covers my kind of job");
+    const group = await screen.findByRole('group', { name: /What kind of job were you hoping for\? \(optional\)/ });
+    expect(within(group).getAllByRole('button').map(chip => chip.textContent)).toEqual(JOB_FAMILIES.map(item => item.label));
+    expect(within(group).getAllByRole('button').every(chip => chip.getAttribute('aria-pressed') === 'false')).toBe(true);
+    expect(screen.getByRole('checkbox', { name: 'You can email me a reply about this answer' })).not.toBeChecked();
     await waitFor(() => expect(screen.getByRole('heading', { name: 'What stopped you?' })).toHaveFocus());
     choose('Send');
-    await screen.findByText('Thanks, this goes straight to the team.');
+    await screen.findByText(THANKS);
     expect(stored()).toHaveLength(1);
-    expect(last()).toEqual({ context: 'onboarding_leave', step: 'roles', outcome: 'submitted', reason: 'unclear', price_band: null, detail: null, contact_ok: false, app_version: null, session_id: null });
+    expect(last()).toMatchObject({ context: 'onboarding_leave', step: 'roles', outcome: 'submitted', reason: 'no_fit_jobs', price_band: null, job_family: null, contact_ok: false, app_version: null, session_id: null });
+    expect(last().submission_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(Object.keys(last()).sort()).toEqual(['app_version', 'contact_ok', 'context', 'job_family', 'outcome', 'price_band', 'reason', 'session_id', 'step', 'submission_id']);
     expect(onFinish).not.toHaveBeenCalled();
     choose('Done');
     expect(onFinish).toHaveBeenCalledExactlyOnceWith('submitted');
   });
-  it('stores the trimmed, capped text and a ticked contact choice', async () => {
+  it('stores the chosen job family and a ticked contact choice; a chip can be unpicked', async () => {
     show({ context: 'loop_no_matches', variant: 'inline', step: '/loop?x=1' });
     choose("It didn't find jobs that fit me");
-    expect(screen.getByLabelText('Which job and city were you hoping for?')).toHaveAttribute('placeholder', 'e.g. Restaurant manager, Dubai');
-    fireEvent.change(screen.getByLabelText('Which job and city were you hoping for?'), { target: { value: `   ${'Restaurant manager, Dubai '.repeat(20)}   ` } });
-    fireEvent.click(screen.getByRole('checkbox', { name: 'You can email me about this' }));
+    choose('Healthcare');
+    expect(screen.getByRole('button', { name: 'Healthcare' })).toHaveAttribute('aria-pressed', 'true');
+    choose('Tech / IT');
+    expect(screen.getByRole('button', { name: 'Healthcare' })).toHaveAttribute('aria-pressed', 'false');
+    choose('Tech / IT');
+    expect(screen.getByRole('button', { name: 'Tech / IT' })).toHaveAttribute('aria-pressed', 'false');
+    choose('Admin / HR');
+    fireEvent.click(screen.getByRole('checkbox', { name: 'You can email me a reply about this answer' }));
     choose('Send');
-    await screen.findByText('Thanks, this goes straight to the team.');
-    const row = last();
-    expect(row.step).toBe('/loop');
-    expect(row.contact_ok).toBe(true);
-    expect((row.detail as string).length).toBeLessThanOrEqual(300);
-    expect(row.detail).toBe((row.detail as string).trim());
-    expect(String(row.detail).startsWith('Restaurant manager, Dubai')).toBe(true);
-    expect(row.reason).toBe('no_fit_jobs');
+    await screen.findByText(THANKS);
+    expect(last()).toMatchObject({ step: '/loop', reason: 'no_fit_jobs', job_family: 'admin_hr', price_band: null, contact_ok: true });
   });
   it('asks the fair-price chips for the price answer and stores the chosen band', async () => {
     show({ context: 'pricing_leave', variant: 'inline', step: '/pricing' });
     choose('It costs more than I want to pay');
-    const chips = screen.getAllByRole('button', { pressed: false });
-    expect(chips.map(chip => chip.textContent)).toEqual(['Only free', 'Up to $5', '$9-19 once', '$29+/month']);
+    expect(screen.getAllByRole('button', { pressed: false }).map(chip => chip.textContent)).toEqual(['Only free', 'Up to $5', '$9-19 once', '$29+/month']);
     choose('$9-19 once');
     expect(screen.getByRole('button', { name: '$9-19 once' })).toHaveAttribute('aria-pressed', 'true');
     choose('Send');
-    await screen.findByText('Thanks, this goes straight to the team.');
-    expect(last()).toMatchObject({ context: 'pricing_leave', reason: 'price', price_band: 'once_9_19', detail: null, contact_ok: false, step: '/pricing' });
+    await screen.findByText(THANKS);
+    expect(last()).toMatchObject({ context: 'pricing_leave', reason: 'price', price_band: 'once_9_19', job_family: null, contact_ok: false, step: '/pricing' });
   });
-  it('sends at once, with no second screen, when the answer has no follow-up', async () => {
+  it('shows only the contact choice, with Send and Skip, for unclear, trust, too long, something didn\'t work and something else', async () => {
+    for (const reason of ['unclear', 'trust', 'too_long', 'broken', 'other'] as const) {
+      const { unmount } = show({ context: 'manual', variant: 'page' });
+      choose(reasonLabel(reason, 'manual'));
+      expect(screen.getByRole('checkbox', { name: 'You can email me a reply about this answer' }), reason).not.toBeChecked();
+      expect(screen.getAllByRole('checkbox'), reason).toHaveLength(1);
+      expect(screen.queryByRole('group', { name: /optional/ }), reason).not.toBeInTheDocument();
+      expect(screen.getAllByRole('button').map(button => button.textContent), reason).toEqual(['Send', 'Skip']);
+      fireEvent.click(screen.getByRole('checkbox'));
+      choose('Send');
+      await screen.findByText(THANKS);
+      expect(last(), reason).toMatchObject({ outcome: 'submitted', reason, price_band: null, job_family: null, contact_ok: true });
+      unmount(); mock.insert.mockClear();
+    }
+  });
+  it('sends "no CV now" and "not job hunting" on one tap, with no second screen and no contact choice', async () => {
     show();
     choose("I don't have my CV with me right now");
-    await screen.findByText('Thanks, this goes straight to the team.');
-    expect(last()).toMatchObject({ outcome: 'submitted', reason: 'no_cv_now', detail: null, contact_ok: false });
+    await screen.findByText(THANKS);
+    expect(last()).toMatchObject({ outcome: 'submitted', reason: 'no_cv_now', price_band: null, job_family: null, contact_ok: false });
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Build a CV from my answers (guide)' })).toHaveAttribute('href', '/help#no-cv');
+    expect(screen.getByRole('link', { name: 'How to build a first CV' })).toHaveAttribute('href', '/help#no-cv');
+    expect(screen.queryByText(/Build a CV from my answers/)).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /contact/i })).not.toBeInTheDocument();
-  });
-  it('sends "not job hunting" at once with no link', async () => {
+    cleanup(); mock.insert.mockClear();
     show({ variant: 'page', context: 'manual', step: '/feedback' });
     choose("I'm not job hunting right now / just looking");
-    await screen.findByText('Thanks, this goes straight to the team.');
-    expect(last()).toMatchObject({ reason: 'not_looking', context: 'manual', step: '/feedback' });
+    await screen.findByText(THANKS);
+    expect(last()).toMatchObject({ reason: 'not_looking', context: 'manual', step: '/feedback', contact_ok: false });
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
     expect(screen.queryByRole('link')).not.toBeInTheDocument();
   });
   it('points a "something didn\'t work" answer to the contact page after it is sent', async () => {
     show();
     choose("Something didn't work");
-    fireEvent.change(screen.getByLabelText('What went wrong?'), { target: { value: 'The page stopped.' } });
     choose('Send');
-    await screen.findByText('Thanks, this goes straight to the team.');
-    expect(last()).toMatchObject({ reason: 'broken', detail: 'The page stopped.' });
+    await screen.findByText(THANKS);
+    expect(last()).toMatchObject({ reason: 'broken', contact_ok: false });
     expect(screen.getByRole('link', { name: 'Open the contact page' })).toHaveAttribute('href', '/contact');
   });
-  it('lets the person skip the follow-up and still keeps the answer they chose, without any contact consent', async () => {
-    show();
-    choose('Setting up takes too long');
-    fireEvent.change(screen.getByLabelText('What would have helped?'), { target: { value: 'typed but skipped' } });
-    fireEvent.click(screen.getByRole('checkbox', { name: 'You can email me about this' }));
+  it('lets the person skip the second screen: the reason alone is stored, with no chip and no contact consent, and the card closes at once', async () => {
+    const { onFinish } = show({ variant: 'inline' });
+    choose("I don't think it covers my kind of job");
+    choose('Finance / accounting');
+    fireEvent.click(screen.getByRole('checkbox'));
     choose('Skip');
-    await screen.findByText('Thanks, this goes straight to the team.');
-    expect(last()).toMatchObject({ outcome: 'submitted', reason: 'too_long', detail: null, contact_ok: false });
+    expect(onFinish).toHaveBeenCalledExactlyOnceWith('submitted');
+    await waitFor(() => expect(stored()).toHaveLength(1));
+    expect(last()).toMatchObject({ outcome: 'submitted', reason: 'no_fit_jobs', job_family: null, price_band: null, contact_ok: false });
+  });
+  it('on the feedback page Skip sends the reason alone and shows the thank-you', async () => {
+    show({ variant: 'page', context: 'manual' });
+    choose('Something else');
+    choose('Skip');
+    await screen.findByText(THANKS);
+    expect(last()).toMatchObject({ outcome: 'submitted', reason: 'other', contact_ok: false });
   });
   it('promises nothing anywhere on any screen', async () => {
     show();
@@ -134,20 +176,20 @@ describe('screen 2: one optional follow-up', () => {
     choose("I'm not comfortable sharing my CV");
     texts.push(screen.getByRole('dialog').textContent ?? '');
     choose('Send');
-    await screen.findByText('Thanks, this goes straight to the team.');
+    await screen.findByText(THANKS);
     texts.push(screen.getByRole('dialog').textContent ?? '');
     expect(texts.join(' ')).not.toMatch(/we('| wi)ll|will (reply|respond|fix|get back)|get back to you|fix (it|this)|within \d/i);
   });
 });
 
 describe('dismissing', () => {
-  it('stores one dismissed row and suppresses the context, for the close button', async () => {
+  it('stores one blank dismissed row and suppresses the context, for the close button', async () => {
     const { onFinish } = show();
     await screen.findByRole('dialog');
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(onFinish).toHaveBeenCalledExactlyOnceWith('dismissed');
-    expect(stored()).toHaveLength(1);
-    expect(last()).toMatchObject({ context: 'onboarding_leave', outcome: 'dismissed', reason: null, price_band: null, detail: null, contact_ok: false, step: 'roles' });
+    await waitFor(() => expect(stored()).toHaveLength(1));
+    expect(last()).toMatchObject({ context: 'onboarding_leave', outcome: 'dismissed', reason: null, price_band: null, job_family: null, contact_ok: false, step: 'roles' });
     expect(isSuppressed('owner-a', 'onboarding_leave')).toBe(true);
   });
   it('treats Skip, Esc and a tap outside as the same dismissal, once', async () => {
@@ -160,7 +202,7 @@ describe('dismissing', () => {
       if (how === 'outside') { fireEvent.pointerDown(document.body); fireEvent.click(document.body); }
       await waitFor(() => expect(onFinish).toHaveBeenCalled());
       expect(onFinish).toHaveBeenCalledExactlyOnceWith('dismissed');
-      expect(stored(), how).toHaveLength(1);
+      await waitFor(() => expect(stored(), how).toHaveLength(1));
       expect(last().outcome).toBe('dismissed');
       unmount();
     }
@@ -170,7 +212,8 @@ describe('dismissing', () => {
     choose('Something else');
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(onFinish).toHaveBeenCalledExactlyOnceWith('dismissed');
-    expect(last()).toMatchObject({ outcome: 'dismissed', reason: null });
+    await waitFor(() => expect(stored()).toHaveLength(1));
+    expect(last()).toMatchObject({ outcome: 'dismissed', reason: null, contact_ok: false });
   });
   it('closes the inline card with the Escape key too', () => {
     const { onFinish } = show({ variant: 'inline', context: 'loop_no_matches' });
@@ -182,41 +225,130 @@ describe('dismissing', () => {
     expect(screen.queryByRole('button', { name: 'Close' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Skip' })).not.toBeInTheDocument();
   });
+  it('gives each dismissal and each answer its own submission id', async () => {
+    for (let round = 0; round < 2; round += 1) { const view = show(); fireEvent.click(await screen.findByRole('button', { name: 'Close' })); view.unmount(); await waitFor(() => expect(stored()).toHaveLength(round + 1)); }
+    expect(new Set(stored().map(row => row.submission_id)).size).toBe(2);
+  });
 });
 
-describe('on the way out of a page', () => {
-  it('"Skip and leave" finishes at once, without waiting for the row to be stored', async () => {
+describe('a pending or stalled write never holds the person', () => {
+  it('keeps Skip, Send and Close enabled while a write is pending, and Close finishes at once with nothing more written', async () => {
     mock.insert.mockReturnValue(new Promise(() => undefined));
-    const { onFinish } = show({ leaving: true, skipLabel: 'Skip and leave' });
-    fireEvent.click(await screen.findByRole('button', { name: 'Skip and leave' }));
+    const { onFinish } = show();
+    choose("I don't have my CV with me right now");
+    expect(screen.getByRole('status')).toHaveTextContent('Sending…');
+    expect(screen.getByRole('button', { name: 'Skip' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(onFinish).toHaveBeenCalledExactlyOnceWith('dismissed');
+    await waitFor(() => expect(stored()).toHaveLength(1));
+    await act(async () => { await Promise.resolve(); });
     expect(stored()).toHaveLength(1);
+    expect(last()).toMatchObject({ outcome: 'submitted', reason: 'no_cv_now' });
   });
-  it('an answer finishes after its row was stored, not before, and shows no thank-you screen', async () => {
+  it('keeps Send enabled on the second screen while pending, and a second tap sends nothing more (one request)', async () => {
     let release: (value: { error: null }) => void = () => undefined;
     mock.insert.mockReturnValue(new Promise(resolve => { release = resolve; }));
-    const { onFinish } = show({ leaving: true, skipLabel: 'Skip and leave' });
-    choose("I don't have my CV with me right now");
-    expect(onFinish).not.toHaveBeenCalled();
-    expect(screen.getByRole('status')).toHaveTextContent('Sending…');
-    for (const button of screen.getAllByRole('button')) expect(button).toBeDisabled();
+    show({ variant: 'inline' });
+    choose('Something else');
+    const send = screen.getByRole('button', { name: 'Send' });
+    fireEvent.click(send); fireEvent.click(send); fireEvent.click(send);
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Skip' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeEnabled();
+    await waitFor(() => expect(stored()).toHaveLength(1));
     await act(async () => { release({ error: null }); });
-    await waitFor(() => expect(onFinish).toHaveBeenCalledExactlyOnceWith('submitted'));
-    expect(screen.queryByText('Thanks, this goes straight to the team.')).not.toBeInTheDocument();
+    await screen.findByText(THANKS);
+    expect(stored()).toHaveLength(1);
   });
-  it('a failed send never holds the person back when leaving, but is said plainly otherwise', async () => {
-    mock.insert.mockResolvedValue({ error: { message: 'FEEDBACK_RATE_LIMIT' } });
-    const leaving = show({ leaving: true });
+  it('Skip on the second screen while pending just closes: no second row', async () => {
+    mock.insert.mockReturnValue(new Promise(() => undefined));
+    const { onFinish } = show({ variant: 'inline' });
+    choose('Something else');
+    choose('Send');
+    choose('Skip');
+    expect(onFinish).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(stored()).toHaveLength(1));
+    await act(async () => { await Promise.resolve(); });
+    expect(stored()).toHaveLength(1);
+  });
+  it('a write that finishes after the card was closed is still remembered as answered for 30 days', async () => {
+    let release: (value: { error: null }) => void = () => undefined;
+    mock.insert.mockReturnValue(new Promise(resolve => { release = resolve; }));
+    show({ variant: 'inline' });
+    choose("I'm not job hunting right now / just looking");
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(isSuppressed('owner-a', 'onboarding_leave', Date.now() + 20 * DAY)).toBe(false);
+    await act(async () => { release({ error: null }); });
+    await waitFor(() => expect(isSuppressed('owner-a', 'onboarding_leave', Date.now() + 20 * DAY)).toBe(true));
+  });
+  it('says plainly that it did not send after the time limit, then a retry sends the same submission id, and a duplicate counts as stored', async () => {
+    vi.useFakeTimers();
+    const rows: string[] = [];
+    mock.insert.mockImplementation((row: { submission_id: string }) => { rows.push(row.submission_id); return rows.length === 1 ? new Promise(() => undefined) : Promise.resolve({ error: { code: '23505', message: 'duplicate key' } }); });
+    show({ variant: 'inline' });
     choose("I don't have my CV with me right now");
-    await waitFor(() => expect(leaving.onFinish).toHaveBeenCalledExactlyOnceWith('submitted'));
-    cleanup();
+    expect(screen.getByRole('status')).toHaveTextContent('Sending…');
+    await act(async () => { await vi.advanceTimersByTimeAsync(6100); });
+    expect(screen.getByRole('alert')).toHaveTextContent('That did not send. You can try again or skip.');
+    expect(screen.queryByText(THANKS)).not.toBeInTheDocument();
+    choose("I don't have my CV with me right now");
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    expect(screen.getByText(THANKS)).toBeInTheDocument();
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toBe(rows[0]);
+  });
+  it('a failed send is said plainly, can be tried again with the same id, and a different answer gets a new id', async () => {
+    mock.insert.mockResolvedValue({ error: { message: 'FEEDBACK_RATE_LIMIT' } });
     show({ variant: 'inline' });
     choose("I don't have my CV with me right now");
     expect(await screen.findByRole('alert')).toHaveTextContent('That did not send. You can try again or skip.');
-    expect(screen.queryByText('Thanks, this goes straight to the team.')).not.toBeInTheDocument();
+    expect(screen.queryByText(THANKS)).not.toBeInTheDocument();
+    choose("I'm not job hunting right now / just looking");
+    await waitFor(() => expect(stored()).toHaveLength(2));
     mock.insert.mockResolvedValue({ error: null });
+    choose("I'm not job hunting right now / just looking");
+    await screen.findByText(THANKS);
+    expect(stored()).toHaveLength(3);
+    expect(stored()[1].submission_id).not.toBe(stored()[0].submission_id);
+    expect(stored()[2].submission_id).toBe(stored()[1].submission_id);
+    expect(isSuppressed('owner-a', 'onboarding_leave', Date.now() + 20 * DAY)).toBe(true);
+  });
+  it('after a failed send, closing does not write a contradicting dismissal', async () => {
+    mock.insert.mockResolvedValue({ error: { message: 'offline' } });
+    const { onFinish } = show({ variant: 'inline' });
     choose("I don't have my CV with me right now");
-    await screen.findByText('Thanks, this goes straight to the team.');
+    await screen.findByRole('alert');
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(onFinish).toHaveBeenCalledTimes(1);
+    expect(stored()).toHaveLength(1);
+  });
+});
+
+describe('one account only', () => {
+  it('closes without sending anything when the signed-in account changes while the card is open', async () => {
+    const onFinish = vi.fn();
+    const view = render(<MemoryRouter><DropOffSurvey context="pricing_leave" variant="inline" userId="owner-a" step="/pricing" onFinish={onFinish} /></MemoryRouter>);
+    choose('It costs more than I want to pay');
+    view.rerender(<MemoryRouter><DropOffSurvey context="pricing_leave" variant="inline" userId="owner-b" step="/pricing" onFinish={onFinish} /></MemoryRouter>);
+    expect(screen.queryByRole('region')).not.toBeInTheDocument();
+    await waitFor(() => expect(onFinish).toHaveBeenCalledExactlyOnceWith('dismissed'));
+    expect(mock.insert).not.toHaveBeenCalled();
+  });
+  it('sends nothing, and says so, when the session already belongs to another account', async () => {
+    mock.sessionUser = 'owner-b';
+    show({ variant: 'inline' });
+    choose("I don't have my CV with me right now");
+    expect(await screen.findByRole('alert')).toHaveTextContent('That did not send');
+    expect(mock.insert).not.toHaveBeenCalled();
+    expect(isSuppressed('owner-a', 'onboarding_leave', Date.now() + 20 * DAY)).toBe(false);
+  });
+  it('sends nothing for a dismissal either when the session belongs to another account', async () => {
+    mock.sessionUser = null;
+    show({ variant: 'inline' });
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    await act(async () => { await Promise.resolve(); });
+    expect(mock.insert).not.toHaveBeenCalled();
   });
 });
 
@@ -244,6 +376,18 @@ describe('focus and the page around it', () => {
     choose('Send');
     await waitFor(() => expect(screen.getByRole('status')).toHaveFocus());
     document.getElementById('before')?.remove();
+  });
+  it('does not pull focus out of a field the person went to while a write was pending', async () => {
+    let release: (value: { error: null }) => void = () => undefined;
+    mock.insert.mockReturnValue(new Promise(resolve => { release = resolve; }));
+    document.body.insertAdjacentHTML('afterbegin', '<input id="elsewhere" aria-label="elsewhere">');
+    show({ variant: 'inline' });
+    choose("I don't have my CV with me right now");
+    (document.getElementById('elsewhere') as HTMLElement).focus();
+    await act(async () => { release({ error: null }); });
+    await screen.findByText(THANKS);
+    expect(document.getElementById('elsewhere')).toHaveFocus();
+    document.getElementById('elsewhere')?.remove();
   });
   it('starts each new screen of the sheet at its top, and keeps the title row and the action row in view while a long list scrolls', async () => {
     show();

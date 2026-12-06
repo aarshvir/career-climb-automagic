@@ -15,6 +15,7 @@
 .ds-option:hover { border-color: var(--jv-brand, #215c43); background: var(--jv-bg-subtle, #f3f8f5); }
 .ds-option:disabled, .ds-chip:disabled, .ds-primary:disabled, .ds-secondary:disabled { opacity: .6; cursor: default; }
 .ds-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.ds-actions--first { margin-top: 0; }
 /* In the sheet the title row and the action row stay in view while a long list scrolls between them, so "Skip and leave" is always one tap away, even at 320 x 568. */
 .ds-sheet .ds-head { position: sticky; top: 0; z-index: 1; margin: 0 -16px 8px; padding: 18px 16px 8px; background: var(--jv-surface, #fff); }
 .ds-sheet .ds-actions { position: sticky; bottom: 0; z-index: 1; margin: 8px -16px 0; padding: 10px 16px calc(14px + env(safe-area-inset-bottom, 0px)); background: var(--jv-surface, #fff); border-top: 1px solid var(--jv-line, #e3e8e4); }
@@ -25,8 +26,11 @@
 .ds-picked { margin: 0; padding: 8px 12px; border-radius: 10px; background: var(--jv-sunken, #ecf3ee); font-size: .9rem; color: var(--jv-ink-2, #3b4a43); overflow-wrap: anywhere; }
 .ds-field { display: grid; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .ds-field label, .ds-field legend { padding: 0; font-weight: 600; font-size: .95rem; }
-.ds-field textarea { box-sizing: border-box; width: 100%; padding: 10px 12px; border: 1px solid var(--jv-line-input, #85918b); border-radius: 10px; background: #fff; color: var(--jv-ink, #0f1d17); font: inherit; font-size: 16px; line-height: 1.45; resize: vertical; }
-.ds-hint { margin: 0; font-size: .82rem; color: var(--jv-ink-3, #5f6d66); }
+.ds-optional { font-weight: 400; color: var(--jv-ink-3, #5f6d66); }
+.ds-note { margin: -4px 0 12px; font-size: .88rem; line-height: 1.4; color: var(--jv-ink-3, #5f6d66); }
+/* The card on the page after the one a person left: part of the page flow at the top of the content, never fixed or floating, so nothing under it moves once it is drawn. */
+.ds-leave { box-sizing: border-box; max-width: 1120px; margin: 0 auto; padding: 12px 16px 0; }
+.ds-leave .ds-card { margin: 0; }
 .ds-chips > div { display: flex; flex-wrap: wrap; gap: 8px; }
 .ds-chip { min-height: 44px; padding: 8px 14px; border: 1px solid var(--jv-line-strong, #cfd7d2); border-radius: 22px; background: var(--jv-surface, #fff); color: var(--jv-ink, #0f1d17); font: inherit; font-size: .92rem; cursor: pointer; }
 .ds-chip[aria-pressed="true"] { border-color: var(--jv-brand, #215c43); background: var(--jv-brand, #215c43); color: #fff; }
@@ -37,7 +41,7 @@
 .ds-thanks { display: grid; gap: 10px; }
 .ds-thanks p { margin: 0; outline: none; }
 .ds-thanks a { color: var(--jv-brand, #215c43); text-decoration: underline; text-underline-offset: 3px; }
-.ds-option:focus-visible, .ds-chip:focus-visible, .ds-primary:focus-visible, .ds-secondary:focus-visible, .ds-x:focus-visible, .ds-field textarea:focus-visible, .ds-contact input:focus-visible, .ds-thanks a:focus-visible { outline: 3px solid var(--jv-brand, #215c43); outline-offset: 2px; }
+.ds-option:focus-visible, .ds-chip:focus-visible, .ds-primary:focus-visible, .ds-secondary:focus-visible, .ds-x:focus-visible, .ds-contact input:focus-visible, .ds-thanks a:focus-visible { outline: 3px solid var(--jv-brand, #215c43); outline-offset: 2px; }
 @media (prefers-reduced-motion: no-preference) { .ds-overlay { animation: ds-fade .16s ease-out; } }
 @keyframes ds-fade { from { opacity: 0; } to { opacity: 1; } }
 @media (min-width: 640px) {

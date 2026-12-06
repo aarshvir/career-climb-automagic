@@ -1,15 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  CONTEXT_REASONS, FEEDBACK_CONTEXTS, FEEDBACK_REASONS, PRICE_BANDS, SHOWN_SUPPRESSION_MS, SUBMITTED_SUPPRESSION_MS, THANKS_TEXT, analyticsSessionId, buildFeedbackRow, canOpenSurvey, claimSurvey, cleanDetail, cleanStep,
-  feedbackRequestInFlight, followUpFor, isSuppressed, latestRunFoundNothing, markDismissed, markSessionSurvey, markShown, markSubmitted, noteLocation, onboardingStepKey, previousSessionEndedInOnboarding,
-  reasonLabel, reasonOptions, resetSurveyMemoryForTests, sendFeedback, setSurveysEnabled, surveyBlocker, surveyShownThisSession, type FeedbackClient,
+  AFTER_LEAVING_NOTE, CONTACT_LABEL, CONTEXT_REASONS, FEEDBACK_CONTEXTS, FEEDBACK_REASONS, INVITATION_TTL_MS, JOB_FAMILIES, PRICE_BANDS, SHOWN_SUPPRESSION_MS, SUBMITTED_SUPPRESSION_MS, THANKS_TEXT, analyticsSessionId, buildFeedbackRow, canOpenSurvey,
+  claimInvitation, claimSurvey, cleanStep, feedbackRequestInFlight, followUpFor, forgetInvitation, invitationAllowedOn, isSuppressed, latestRunFoundNothing, markDismissed, markSessionSurvey, markShown, markSubmitted, newSubmissionId,
+  noteLocation, offerInvitation, onboardingStepKey, pendingInvitation, previousSessionEndedInOnboarding, reasonLabel, reasonOptions, resetSurveyMemoryForTests, sendFeedback, setSurveysEnabled, surveyBlocker, surveyShownThisSession,
+  type FeedbackClient,
 } from '@/lib/feedback';
+import { resetFeedbackCardForTests } from '@/lib/feedback-card';
 
 /** The questionnaire's codes, wording and rules (design of 6 Dec 2026). All data is fictional and nothing leaves the test. */
 const DAY = 86_400_000;
 const user = 'user-a';
 const VISIT = '11111111-1111-4111-8111-111111111111';
-const reset = () => { window.localStorage.clear(); window.sessionStorage.clear(); resetSurveyMemoryForTests(); };
+const reset = () => { window.localStorage.clear(); window.sessionStorage.clear(); resetSurveyMemoryForTests(); resetFeedbackCardForTests(); };
 beforeEach(reset);
 afterEach(() => { reset(); document.body.innerHTML = ''; vi.useRealTimers(); });
 
@@ -43,31 +45,32 @@ describe('the questions: codes and exact wording', () => {
     expect(reasonOptions('manual').map(item => item.code)).toEqual([...FEEDBACK_REASONS]);
     for (const context of FEEDBACK_CONTEXTS) expect(CONTEXT_REASONS[context].length).toBeLessThanOrEqual(9);
   });
-  it('asks the one follow-up that fits the answer, or none', () => {
-    expect(followUpFor('no_fit_jobs')).toEqual({ kind: 'text', prompt: 'Which job and city were you hoping for?', example: 'Restaurant manager, Dubai' });
-    expect(followUpFor('price')).toEqual({ kind: 'chips', prompt: 'What would feel fair?' });
-    expect(followUpFor('broken')).toEqual({ kind: 'text', prompt: 'What went wrong?' });
-    for (const reason of ['unclear', 'trust', 'too_long', 'other'] as const) expect(followUpFor(reason)).toEqual({ kind: 'text', prompt: 'What would have helped?' });
+  it('asks fixed choices only: job-family chips, price chips, only the contact choice, or nothing (no free text)', () => {
+    expect(followUpFor('no_fit_jobs')).toEqual({ kind: 'chips', field: 'job_family', prompt: 'What kind of job were you hoping for?' });
+    expect(followUpFor('price')).toEqual({ kind: 'chips', field: 'price_band', prompt: 'What would feel fair?' });
+    for (const reason of ['unclear', 'trust', 'too_long', 'broken', 'other'] as const) expect(followUpFor(reason)).toEqual({ kind: 'contact' });
     for (const reason of ['no_cv_now', 'not_looking'] as const) expect(followUpFor(reason)).toEqual({ kind: 'none' });
+    for (const reason of FEEDBACK_REASONS) expect(['none', 'contact', 'chips']).toContain(followUpFor(reason).kind);
+  });
+  it('has the eight job-family chips of the design, and the contact wording that offers a reply to the answer only', () => {
+    expect(JOB_FAMILIES.map(item => [item.code, item.label])).toEqual([
+      ['tech', 'Tech / IT'], ['sales_marketing', 'Sales / marketing'], ['finance', 'Finance / accounting'], ['hospitality_retail', 'Hospitality / retail'],
+      ['healthcare', 'Healthcare'], ['engineering_construction', 'Engineering / construction'], ['admin_hr', 'Admin / HR'], ['other_family', 'Something else'],
+    ]);
+    expect(CONTACT_LABEL).toBe('You can email me a reply about this answer');
   });
   it('promises nothing in its copy', () => {
-    const copy = [THANKS_TEXT, ...FEEDBACK_REASONS.flatMap(reason => [reasonLabel(reason, 'manual'), reasonLabel(reason, 'onboarding_leave'), JSON.stringify(followUpFor(reason))])].join(' ');
+    const copy = [THANKS_TEXT, AFTER_LEAVING_NOTE, CONTACT_LABEL, ...FEEDBACK_REASONS.flatMap(reason => [reasonLabel(reason, 'manual'), reasonLabel(reason, 'onboarding_leave'), JSON.stringify(followUpFor(reason))])].join(' ');
     expect(THANKS_TEXT).toBe('Thanks, this goes straight to the team.');
     expect(copy).not.toMatch(/we('| wi)ll|will (reply|respond|fix|get back)|get back to you|fix(ed)? (it|this)|within|soon/i);
   });
 });
 
 describe('what is stored', () => {
-  it('trims and caps the text at 300 characters by code point, and drops control characters', () => {
-    expect(cleanDetail('  Restaurant manager,\n\tDubai  ')).toBe('Restaurant manager, Dubai');
-    expect(cleanDetail('   ')).toBeNull();
-    expect(cleanDetail(undefined)).toBeNull();
-    expect(cleanDetail('a'.repeat(400))).toHaveLength(300);
-    const emoji = cleanDetail('😀'.repeat(400)) as string;
-    expect(Array.from(emoji)).toHaveLength(300);
-    expect(emoji).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])/);
-    expect(cleanDetail('x'.repeat(299) + ' ' + 'y'.repeat(10))).toBe('x'.repeat(299));
-    expect(cleanDetail('a\u0000b')).toBe('a b');
+  it('has no free text anywhere in what is built or stored', async () => {
+    const row = buildFeedbackRow({ context: 'manual', outcome: 'submitted', reason: 'other', contactOk: true, ...({ detail: 'a long personal note' } as object) });
+    expect(Object.keys(row).sort()).toEqual(['app_version', 'contact_ok', 'context', 'job_family', 'outcome', 'price_band', 'reason', 'session_id', 'step', 'submission_id']);
+    expect(JSON.stringify(row)).not.toContain('personal note');
   });
   it('keeps a query string and fragment out of the step', () => {
     expect(cleanStep('/pricing?plan=starter&utm_source=x#passes')).toBe('/pricing');
@@ -80,19 +83,27 @@ describe('what is stored', () => {
   });
   it('builds a submitted row with the answer, and a dismissal row with none', () => {
     window.sessionStorage.setItem('jv_visit_v2', JSON.stringify({ id: VISIT }));
-    const submitted = buildFeedbackRow({ context: 'onboarding_leave', outcome: 'submitted', step: 'roles', reason: 'no_fit_jobs', detail: '  Restaurant manager, Dubai ', contactOk: true });
-    expect(submitted).toEqual({ context: 'onboarding_leave', step: 'roles', outcome: 'submitted', reason: 'no_fit_jobs', price_band: null, detail: 'Restaurant manager, Dubai', contact_ok: true, app_version: null, session_id: VISIT });
-    const dismissed = buildFeedbackRow({ context: 'pricing_leave', outcome: 'dismissed', step: '/pricing?plan=x', reason: 'price', priceBand: 'free', detail: 'ignored', contactOk: true });
-    expect(dismissed).toEqual({ context: 'pricing_leave', step: '/pricing', outcome: 'dismissed', reason: null, price_band: null, detail: null, contact_ok: false, app_version: null, session_id: VISIT });
+    const id = '33333333-3333-4333-8333-333333333333';
+    const submitted = buildFeedbackRow({ context: 'onboarding_leave', outcome: 'submitted', step: 'roles', reason: 'no_fit_jobs', jobFamily: 'healthcare', contactOk: true, submissionId: id });
+    expect(submitted).toEqual({ submission_id: id, context: 'onboarding_leave', step: 'roles', outcome: 'submitted', reason: 'no_fit_jobs', price_band: null, job_family: 'healthcare', contact_ok: true, app_version: null, session_id: VISIT });
+    const dismissed = buildFeedbackRow({ context: 'pricing_leave', outcome: 'dismissed', step: '/pricing?plan=x', reason: 'price', priceBand: 'free', jobFamily: 'tech', contactOk: true, submissionId: id });
+    expect(dismissed).toEqual({ submission_id: id, context: 'pricing_leave', step: '/pricing', outcome: 'dismissed', reason: null, price_band: null, job_family: null, contact_ok: false, app_version: null, session_id: VISIT });
   });
-  it('sends the price chip only with the price answer, text only with a text question, and contact consent only when asked', () => {
-    const base = { context: 'manual' as const, outcome: 'submitted' as const, priceBand: 'up_to_5' as const, detail: 'some words', contactOk: true };
-    expect(buildFeedbackRow({ ...base, reason: 'price' })).toMatchObject({ price_band: 'up_to_5', detail: null, contact_ok: true });
-    expect(buildFeedbackRow({ ...base, reason: 'broken' })).toMatchObject({ price_band: null, detail: 'some words', contact_ok: true });
-    expect(buildFeedbackRow({ ...base, reason: 'no_cv_now' })).toMatchObject({ price_band: null, detail: null, contact_ok: false });
-    expect(buildFeedbackRow({ ...base, reason: 'not_looking' })).toMatchObject({ contact_ok: false });
+  it('sends the price chip only with the price answer, the job family only with "no fit", and the contact choice only with an answer that has a second screen', () => {
+    const base = { context: 'manual' as const, outcome: 'submitted' as const, priceBand: 'up_to_5' as const, jobFamily: 'finance' as const, contactOk: true };
+    expect(buildFeedbackRow({ ...base, reason: 'price' })).toMatchObject({ price_band: 'up_to_5', job_family: null, contact_ok: true });
+    expect(buildFeedbackRow({ ...base, reason: 'no_fit_jobs' })).toMatchObject({ price_band: null, job_family: 'finance', contact_ok: true });
+    for (const reason of ['unclear', 'trust', 'too_long', 'broken', 'other'] as const) expect(buildFeedbackRow({ ...base, reason })).toMatchObject({ price_band: null, job_family: null, contact_ok: true });
+    for (const reason of ['no_cv_now', 'not_looking'] as const) expect(buildFeedbackRow({ ...base, reason })).toMatchObject({ price_band: null, job_family: null, contact_ok: false });
     expect(buildFeedbackRow({ ...base, reason: 'price', priceBand: null })).toMatchObject({ price_band: null });
     expect(buildFeedbackRow({ ...base, reason: 'broken', contactOk: undefined })).toMatchObject({ contact_ok: false });
+    expect(buildFeedbackRow({ ...base, reason: 'no_fit_jobs', jobFamily: 'plumber' as never })).toMatchObject({ job_family: null });
+  });
+  it('makes a fresh uuid for each deliberate answer, and the row carries the id it was given', () => {
+    const a = newSubmissionId(), b = newSubmissionId();
+    expect(a).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(a).not.toBe(b);
+    expect(buildFeedbackRow({ context: 'manual', outcome: 'dismissed' }, a).submission_id).toBe(a);
   });
   it('reads the analytics session id the tracker keeps, and nothing else', () => {
     expect(analyticsSessionId()).toBeNull();
@@ -110,11 +121,53 @@ describe('sending', () => {
     const insert = vi.fn(() => result());
     return { client: { from: () => ({ insert }) } as unknown as FeedbackClient, insert };
   };
-  it('inserts one row into the questionnaire table and reports success', async () => {
+  it('inserts one row into the questionnaire table and reports success, never sending user_id or created_at', async () => {
     const { client: fake, insert } = client(() => Promise.resolve({ error: null }));
-    expect(await sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other', detail: 'text' }, { client: fake })).toBe(true);
+    expect(await sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other' }, { client: fake })).toBe(true);
     expect(insert).toHaveBeenCalledTimes(1);
-    expect(Object.keys(insert.mock.calls[0][0] as object).sort()).toEqual(['app_version', 'contact_ok', 'context', 'detail', 'outcome', 'price_band', 'reason', 'session_id', 'step']);
+    expect(Object.keys(insert.mock.calls[0][0] as object).sort()).toEqual(['app_version', 'contact_ok', 'context', 'job_family', 'outcome', 'price_band', 'reason', 'session_id', 'step', 'submission_id']);
+  });
+  it('treats a unique violation on the submission id as "already stored", so a retry after a slow first write is a success', async () => {
+    const id = newSubmissionId();
+    const { client: fake, insert } = client(() => Promise.resolve({ error: { code: '23505', message: 'duplicate key value violates unique constraint' } }));
+    expect(await sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other', submissionId: id }, { client: fake })).toBe(true);
+    expect((insert.mock.calls[0][0] as { submission_id: string }).submission_id).toBe(id);
+    expect(await sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other' }, { client: client(() => Promise.resolve({ error: { code: '42501', message: 'permission denied' } })).client })).toBe(false);
+  });
+  it('sends again with the same id after a timeout, so a delayed first write and its retry carry one submission id', async () => {
+    vi.useFakeTimers();
+    const id = newSubmissionId();
+    const seen: string[] = [];
+    let first = true;
+    const slow = { from: () => ({ insert: (row: { submission_id: string }) => { seen.push(row.submission_id); if (first) { first = false; return new Promise(() => undefined); } return Promise.resolve({ error: { code: '23505' } }); } }) } as unknown as FeedbackClient;
+    const one = sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other', submissionId: id }, { client: slow, timeoutMs: 1000 });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await one).toBe(false);
+    expect(await sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other', submissionId: id }, { client: slow, timeoutMs: 1000 })).toBe(true);
+    expect(seen).toEqual([id, id]);
+  });
+  it('joins a second activation of the same answer while the first is pending: one request', async () => {
+    const id = newSubmissionId();
+    let release: (value: { error: null }) => void = () => undefined;
+    const { client: fake, insert } = client(() => new Promise(resolve => { release = resolve as typeof release; }));
+    const first = sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other', submissionId: id }, { client: fake });
+    const second = sendFeedback({ context: 'manual', outcome: 'submitted', reason: 'other', submissionId: id }, { client: fake });
+    release({ error: null });
+    expect(await Promise.all([first, second])).toEqual([true, true]);
+    expect(insert).toHaveBeenCalledTimes(1);
+  });
+  it('sends nothing when the current session belongs to someone else than the person who saw the card', async () => {
+    const withSession = (sessionUser: string | null) => {
+      const insert = vi.fn(() => Promise.resolve({ error: null }));
+      return { client: { from: () => ({ insert }), auth: { getSession: () => Promise.resolve({ data: { session: sessionUser ? { user: { id: sessionUser } } : null } }) } } as unknown as FeedbackClient, insert };
+    };
+    const same = withSession('user-a'), other = withSession('user-b'), none = withSession(null);
+    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: same.client, userId: 'user-a' })).toBe(true);
+    expect(same.insert).toHaveBeenCalledTimes(1);
+    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: other.client, userId: 'user-a' })).toBe(false);
+    expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: none.client, userId: 'user-a' })).toBe(false);
+    expect(other.insert).not.toHaveBeenCalled();
+    expect(none.insert).not.toHaveBeenCalled();
   });
   it('never rejects: a refusal, a throw and a stall all return false', async () => {
     expect(await sendFeedback({ context: 'manual', outcome: 'dismissed' }, { client: client(() => Promise.resolve({ error: { message: 'FEEDBACK_RATE_LIMIT' } })).client })).toBe(false);
@@ -211,14 +264,22 @@ describe('when a survey may not open', () => {
 });
 
 describe('the latest-run trigger and the "later session after onboarding" memory', () => {
-  it('fires only when the latest run completed with no match', () => {
+  const lane = (status: string) => ({ status });
+  const read = [lane('completed'), lane('completed')];
+  it('fires only when the latest run completed with no match and every source it names was read to the end', () => {
     expect(latestRunFoundNothing(undefined)).toBe(false);
     expect(latestRunFoundNothing([])).toBe(false);
-    expect(latestRunFoundNothing([{ status: 'completed', opportunityIds: [] }])).toBe(true);
-    expect(latestRunFoundNothing([{ status: 'completed', opportunityIds: ['a'] }])).toBe(false);
-    expect(latestRunFoundNothing([{ status: 'failed', opportunityIds: [] }])).toBe(false);
-    expect(latestRunFoundNothing([{ status: 'running', opportunityIds: [] }])).toBe(false);
-    expect(latestRunFoundNothing([{ status: 'completed', opportunityIds: ['a'] }, { status: 'completed', opportunityIds: [] }])).toBe(false);
+    expect(latestRunFoundNothing([{ status: 'completed', opportunityIds: [], lanes: read }])).toBe(true);
+    expect(latestRunFoundNothing([{ status: 'completed', opportunityIds: ['a'], lanes: read }])).toBe(false);
+    expect(latestRunFoundNothing([{ status: 'failed', opportunityIds: [], lanes: read }])).toBe(false);
+    expect(latestRunFoundNothing([{ status: 'running', opportunityIds: [], lanes: read }])).toBe(false);
+    expect(latestRunFoundNothing([{ status: 'completed', opportunityIds: ['a'], lanes: read }, { status: 'completed', opportunityIds: [], lanes: read }])).toBe(false);
+  });
+  it('does not ask when a source was left unread, blocked, partly read or not connected, or when the run names no source', () => {
+    for (const status of ['partial', 'blocked', 'not_connected', 'not_run']) {
+      expect(latestRunFoundNothing([{ status: 'completed', opportunityIds: [], lanes: [lane('completed'), lane(status)] }]), status).toBe(false);
+    }
+    expect(latestRunFoundNothing([{ status: 'completed', opportunityIds: [], lanes: [] }])).toBe(false);
   });
   it('knows a later session followed a visit that ended in onboarding, never one that ended elsewhere or in the same session', () => {
     const other = '22222222-2222-4222-8222-222222222222';
@@ -258,5 +319,73 @@ describe('the latest-run trigger and the "later session after onboarding" memory
     noteLocation(user, '/loop');
     expect(previousSessionEndedInOnboarding(user)).toBe(false);
     expect(previousSessionEndedInOnboarding('nobody')).toBe(false);
+  });
+});
+
+describe('the invitation: what is remembered when an armed page is left, and where it may show', () => {
+  const arm = () => { setSurveysEnabled(true); resetFeedbackCardForTests(undefined, (() => null) as never); };
+  const offer = (over: Partial<Parameters<typeof offerInvitation>[0]> = {}, now?: number) => offerInvitation({ userId: user, context: 'pricing_leave', step: '/pricing', fromPath: '/pricing', ...over }, now);
+  it('keeps nothing unless the shell is armed, the person is signed in and the card code has already loaded', () => {
+    expect(offer()).toBe(false);
+    setSurveysEnabled(true);
+    expect(offer()).toBe(false);
+    expect(pendingInvitation()).toBeNull();
+    arm();
+    expect(offer({ userId: '' })).toBe(false);
+    expect(offer()).toBe(true);
+    expect(pendingInvitation()).toMatchObject({ userId: user, context: 'pricing_leave', fromPath: '/pricing' });
+  });
+  it('writes nothing to the browser', () => {
+    arm(); offer(); claimInvitation({ userId: user, pathname: '/dashboard' });
+    expect(window.sessionStorage.length).toBe(1);   // only the one-survey-per-session mark made by a claim
+    expect(window.localStorage.getItem('jv_survey_last_v1:' + user)).toBeNull();
+    reset(); arm(); offer();
+    expect(window.localStorage.length).toBe(0);
+    expect(window.sessionStorage.length).toBe(0);
+  });
+  it('is claimed once, by the same person, on a different page, within 15 seconds, and counts as the one survey of the session', () => {
+    arm(); offer({}, 1000);
+    expect(claimInvitation({ userId: 'user-b', pathname: '/dashboard', now: 1500 })).toBeNull();
+    expect(pendingInvitation()).toBeNull();
+    offer({}, 1000);
+    expect(claimInvitation({ userId: user, pathname: '/pricing', now: 1500 })).toBeNull();
+    offer({}, 1000);
+    expect(claimInvitation({ userId: user, pathname: '/dashboard', now: 1000 + INVITATION_TTL_MS + 1 })).toBeNull();
+    offer({}, 1000);
+    expect(claimInvitation({ userId: user, pathname: '/dashboard', now: 1500 })).toMatchObject({ context: 'pricing_leave' });
+    expect(surveyShownThisSession()).toBe(true);
+    expect(isSuppressed(user, 'pricing_leave', 1500)).toBe(true);
+    expect(claimInvitation({ userId: user, pathname: '/dashboard', now: 1600 })).toBeNull();
+  });
+  it('is not kept for a context that is suppressed or when a survey was already shown this session', () => {
+    arm(); markShown(user, 'pricing_leave');
+    expect(offer()).toBe(false);
+    reset(); arm(); markSessionSurvey();
+    expect(offer()).toBe(false);
+  });
+  it('never shows on sign-in, the setup, the feedback page or administration, nor where the person carried on', () => {
+    for (const path of ['/auth', '/auth/callback', '/onboarding', '/feedback', '/admin', '/admin/users', '/marketing-admin']) expect(invitationAllowedOn('onboarding_leave', path), path).toBe(false);
+    expect(invitationAllowedOn('onboarding_leave', '/loop')).toBe(true);
+    expect(invitationAllowedOn('onboarding_leave', '/check')).toBe(true);
+    expect(invitationAllowedOn('pricing_leave', '/check')).toBe(false);
+    expect(invitationAllowedOn('pricing_leave', '/cv-check')).toBe(false);
+    expect(invitationAllowedOn('pricing_leave', '/faq')).toBe(true);
+    expect(invitationAllowedOn('cv_check_limit', '/pricing')).toBe(false);
+    expect(invitationAllowedOn('cv_check_limit', '/dashboard')).toBe(true);
+    arm(); offer({ context: 'cv_check_limit', fromPath: '/check' });
+    expect(claimInvitation({ userId: user, pathname: '/pricing' })).toBeNull();
+  });
+  it('is not claimed while a field has focus or a dialog is open on the page that was reached', () => {
+    arm(); offer();
+    document.body.innerHTML = '<input id="f">'; (document.getElementById('f') as HTMLElement).focus();
+    expect(claimInvitation({ userId: user, pathname: '/dashboard' })).toBeNull();
+    expect(surveyShownThisSession()).toBe(false);
+  });
+  it('forgets an earlier copy of the same page but keeps one made from another page', () => {
+    arm(); offer({ fromPath: '/pricing' });
+    forgetInvitation('/check');
+    expect(pendingInvitation()).not.toBeNull();
+    forgetInvitation('/pricing');
+    expect(pendingInvitation()).toBeNull();
   });
 });

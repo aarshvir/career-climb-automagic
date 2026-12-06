@@ -1,12 +1,19 @@
 // @vitest-environment node
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
-import { CONTEXT_REASONS, FEEDBACK_CONTEXTS, FEEDBACK_OUTCOMES, FEEDBACK_REASONS, PRICE_BANDS, DETAIL_MAX } from '../../lib/feedback-codes';
+import { CONTEXT_REASONS, FEEDBACK_CONTEXTS, FEEDBACK_OUTCOMES, FEEDBACK_REASONS, JOB_FAMILIES, PRICE_BANDS, followUpFor } from '../../lib/feedback-codes';
 
 /**
- * The drop-off questionnaire's table (design of 6 Dec 2026), run against a real Postgres (PGlite): the check constraints, the insert-only row-level
- * security for signed-in people, the column-level grant, the 10-rows-a-day limit and the cascade. All data is fictional.
+ * The drop-off questionnaire's table (design of 6 Dec 2026, corrected after review), run against a real Postgres engine (PGlite, one in-process connection): the
+ * check constraints and the dismissal and answer contract, the unique submission id, the insert-only row-level security for signed-in people, the column-level
+ * grants, the 10-rows-a-day limit and the cascade. All data is fictional.
+ *
+ * What this harness cannot prove: true concurrency between two database connections (PGlite runs one query at a time, so "two concurrent inserts" here are two
+ * requests queued back to back; the advisory lock is checked to be in the function but its blocking behaviour is not exercised), Supabase's PostgREST layer and its
+ * JWT-to-role handling (the JWT claim and the roles are simulated with SET ROLE and a setting), and deletion through the real Supabase Auth service (the cascade is
+ * checked against a stand-in auth.users table).
  */
 const MIGRATION = 'supabase/migrations/20261206090000_jobvance_feedback_responses.sql';
 let db: PGlite, sql = '';
@@ -17,15 +24,16 @@ async function asUser(id: string | null) {
   await db.exec('RESET ROLE; SET ROLE authenticated;');
   await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [id ?? '']);
 }
-const row = (over: Record<string, unknown> = {}) => ({ context: 'onboarding_leave', step: 'roles', outcome: 'submitted', reason: 'no_fit_jobs', price_band: null, detail: null, contact_ok: false, app_version: null, session_id: null, ...over });
+const row = (over: Record<string, unknown> = {}) => ({ submission_id: randomUUID(), context: 'onboarding_leave', step: 'roles', outcome: 'submitted', reason: 'no_fit_jobs', price_band: null, job_family: null, contact_ok: false, app_version: null, session_id: null, ...over });
 async function insert(values: Record<string, unknown> = {}) {
   const v = row(values);
-  return db.query('INSERT INTO public.jobvance_feedback_responses(context,step,outcome,reason,price_band,detail,contact_ok,app_version,session_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
-    [v.context, v.step, v.outcome, v.reason, v.price_band, v.detail, v.contact_ok, v.app_version, v.session_id]);
+  return db.query('INSERT INTO public.jobvance_feedback_responses(submission_id,context,step,outcome,reason,price_band,job_family,contact_ok,app_version,session_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
+    [v.submission_id, v.context, v.step, v.outcome, v.reason, v.price_band, v.job_family, v.contact_ok, v.app_version, v.session_id]);
 }
+const dismissal = (over: Record<string, unknown> = {}) => ({ outcome: 'dismissed', reason: null, price_band: null, job_family: null, contact_ok: false, ...over });
 const asOwnerCount = async () => { await db.exec('RESET ROLE;'); return Number((await db.query<{ n: number }>('SELECT count(*)::int AS n FROM public.jobvance_feedback_responses')).rows[0].n); };
 const list = (text: string) => [...text.matchAll(/'([a-z0-9_]+)'/g)].map(match => match[1]);
-/** The values of `<column> ... IN (...)` in the migration, or of the first IN list on the column's line. */
+/** The values of `<column> ... IN (...)` in the migration, from the column's own line. */
 function constraintValues(column: string): string[] {
   const line = sql.split('\n').find(candidate => new RegExp(`^\\s*${column} text`).test(candidate));
   const found = line?.match(/IN \(([^)]*)\)/);
@@ -44,44 +52,80 @@ afterAll(async () => { await db?.close(); });
 beforeEach(async () => { await db.exec('RESET ROLE; TRUNCATE public.jobvance_feedback_responses;'); await db.query('INSERT INTO auth.users(id) VALUES($1),($2) ON CONFLICT DO NOTHING', [owner, other]); await asUser(owner); });
 
 describe('codes in the client and in the migration are the same lists', () => {
-  it('contexts, reasons, outcomes and price chips match the check constraints', () => {
+  it('contexts, reasons, outcomes, price chips and job families match the check constraints', () => {
     expect(constraintValues('context').sort()).toEqual([...FEEDBACK_CONTEXTS].sort());
     expect(constraintValues('outcome').sort()).toEqual([...FEEDBACK_OUTCOMES].sort());
     expect(constraintValues('price_band').sort()).toEqual(PRICE_BANDS.map(item => item.code).sort());
-    const reasonLine = sql.split('\n').find(line => /^\s*reason text/.test(line)) ?? '';
-    expect(list(reasonLine.match(/IN \(([^)]*)\)/)?.[1] ?? '').sort()).toEqual([...FEEDBACK_REASONS].sort());
-    expect(sql).toContain(`BETWEEN 1 AND ${DETAIL_MAX}`);
+    expect(constraintValues('job_family').sort()).toEqual(JOB_FAMILIES.map(item => item.code).sort());
+    expect(constraintValues('reason').sort()).toEqual([...FEEDBACK_REASONS].sort());
   });
-  it('every context offers only reasons the table accepts', () => {
+  it('every context offers only reasons the table accepts, and no free-text column exists', async () => {
     for (const context of FEEDBACK_CONTEXTS) for (const reason of CONTEXT_REASONS[context]) expect(FEEDBACK_REASONS).toContain(reason);
+    expect(sql).not.toMatch(/\bdetail\b/);
+    await db.exec('RESET ROLE;');
+    const columns = (await db.query<{ column_name: string; data_type: string }>("SELECT column_name, data_type FROM information_schema.columns WHERE table_name='jobvance_feedback_responses' ORDER BY column_name")).rows;
+    expect(columns.map(column => column.column_name)).toEqual(['app_version', 'contact_ok', 'context', 'created_at', 'id', 'job_family', 'outcome', 'price_band', 'reason', 'session_id', 'step', 'submission_id', 'user_id']);
+    expect(columns.filter(column => column.data_type === 'text').map(column => column.column_name)).toEqual(['app_version', 'context', 'job_family', 'outcome', 'price_band', 'reason', 'session_id', 'step']);
+  });
+  it('the client only builds a follow-up chip for the reason the table accepts it with', () => {
+    for (const reason of FEEDBACK_REASONS) {
+      const follow = followUpFor(reason);
+      if (follow.kind === 'chips') expect(follow.field).toBe(reason === 'price' ? 'price_band' : 'job_family');
+    }
   });
 });
 
 describe('the table accepts what the client sends and refuses the rest', () => {
   it('stores a submitted answer and a dismissal, with the server filling id, time and owner', async () => {
     await insert();
-    await insert({ context: 'pricing_leave', step: '/pricing', outcome: 'dismissed', reason: null });
-    await insert({ context: 'pricing_leave', step: '/pricing', reason: 'price', price_band: 'up_to_5', detail: null, contact_ok: true });
+    await insert({ context: 'pricing_leave', step: '/pricing', ...dismissal() });
+    await insert({ context: 'pricing_leave', step: '/pricing', reason: 'price', price_band: 'up_to_5', contact_ok: true });
+    await insert({ context: 'loop_no_matches', step: '/loop', reason: 'no_fit_jobs', job_family: 'healthcare' });
     await db.exec('RESET ROLE;');
     const rows = (await db.query<{ user_id: string; created_at: Date; id: string; outcome: string }>('SELECT * FROM public.jobvance_feedback_responses ORDER BY created_at, outcome')).rows;
-    expect(rows).toHaveLength(3);
+    expect(rows).toHaveLength(4);
     for (const stored of rows) { expect(stored.user_id).toBe(owner); expect(stored.id).toMatch(/^[0-9a-f-]{36}$/); expect(stored.created_at).toBeInstanceOf(Date); }
   });
-  it('rejects unknown codes and out-of-range text', async () => {
+  it('accepts every job family and every price chip with the reason that asks for it', async () => {
+    for (const family of JOB_FAMILIES) await insert({ reason: 'no_fit_jobs', job_family: family.code });
+    expect(await asOwnerCount()).toBe(JOB_FAMILIES.length);
+    await db.exec('TRUNCATE public.jobvance_feedback_responses;'); await asUser(owner);
+    for (const band of PRICE_BANDS) await insert({ reason: 'price', price_band: band.code });
+    expect(await asOwnerCount()).toBe(PRICE_BANDS.length);
+  });
+  it('rejects unknown codes and out-of-range values', async () => {
     await expect(insert({ context: 'checkout' })).rejects.toThrow(/check constraint/);
     await expect(insert({ outcome: 'later' })).rejects.toThrow(/check constraint/);
     await expect(insert({ reason: 'bored' })).rejects.toThrow(/check constraint/);
-    await expect(insert({ price_band: 'cheap' })).rejects.toThrow(/check constraint/);
-    await expect(insert({ detail: 'x'.repeat(DETAIL_MAX + 1) })).rejects.toThrow(/check constraint/);
-    await expect(insert({ detail: '' })).rejects.toThrow(/check constraint/);
-    await expect(insert({ detail: ' padded ' })).rejects.toThrow(/check constraint/);
+    await expect(insert({ price_band: 'cheap', reason: 'price' })).rejects.toThrow(/check constraint/);
+    await expect(insert({ job_family: 'plumber' })).rejects.toThrow(/check constraint/);
     await expect(insert({ app_version: 'v'.repeat(41) })).rejects.toThrow(/check constraint/);
     await expect(insert({ session_id: 's'.repeat(65) })).rejects.toThrow(/check constraint/);
-    await insert({ detail: 'x'.repeat(DETAIL_MAX) });
   });
-  it('requires a reason for a submitted answer, and allows none for a dismissal', async () => {
-    await expect(insert({ outcome: 'submitted', reason: null })).rejects.toThrow(/jobvance_feedback_reason_when_submitted/);
-    await insert({ outcome: 'dismissed', reason: null });
+  it('requires a reason for a submitted answer', async () => {
+    await expect(insert({ outcome: 'submitted', reason: null })).rejects.toThrow(/jobvance_feedback_submitted_has_reason/);
+  });
+  it('keeps every answer field and the contact choice blank on a dismissal', async () => {
+    await insert(dismissal());
+    await expect(insert(dismissal({ reason: 'other' }))).rejects.toThrow(/jobvance_feedback_dismissed_is_blank/);
+    await expect(insert(dismissal({ reason: 'price', price_band: 'free' }))).rejects.toThrow(/jobvance_feedback_dismissed_is_blank/);
+    await expect(insert(dismissal({ reason: 'no_fit_jobs', job_family: 'tech' }))).rejects.toThrow(/jobvance_feedback_dismissed_is_blank/);
+    await expect(insert(dismissal({ price_band: 'free' }))).rejects.toThrow(/check constraint/);
+    await expect(insert(dismissal({ job_family: 'tech' }))).rejects.toThrow(/check constraint/);
+    await expect(insert(dismissal({ contact_ok: true }))).rejects.toThrow(/jobvance_feedback_dismissed_is_blank/);
+    expect(await asOwnerCount()).toBe(1);
+    await db.exec('RESET ROLE;');
+    const stored = (await db.query<{ reason: string | null; price_band: string | null; job_family: string | null; contact_ok: boolean }>('SELECT reason, price_band, job_family, contact_ok FROM public.jobvance_feedback_responses')).rows[0];
+    expect(stored).toEqual({ reason: null, price_band: null, job_family: null, contact_ok: false });
+  });
+  it('allows a price chip only with the price reason and a job family only with "no fit"', async () => {
+    await expect(insert({ reason: 'other', price_band: 'free' })).rejects.toThrow(/jobvance_feedback_price_band_needs_price/);
+    await expect(insert({ reason: 'no_fit_jobs', price_band: 'free' })).rejects.toThrow(/jobvance_feedback_price_band_needs_price/);
+    await expect(insert({ reason: 'other', job_family: 'tech' })).rejects.toThrow(/jobvance_feedback_job_family_needs_no_fit/);
+    await expect(insert({ reason: 'price', job_family: 'tech' })).rejects.toThrow(/jobvance_feedback_job_family_needs_no_fit/);
+    await expect(insert({ outcome: 'submitted', reason: null, price_band: 'free' })).rejects.toThrow(/check constraint/);
+    await insert({ reason: 'price', price_band: 'free' });
+    await insert({ reason: 'no_fit_jobs', job_family: 'tech' });
   });
   it('keeps a query string or fragment out of step', async () => {
     await expect(insert({ step: '/pricing?plan=x' })).rejects.toThrow(/check constraint/);
@@ -91,25 +135,80 @@ describe('the table accepts what the client sends and refuses the rest', () => {
     await insert({ step: '/pricing' });
   });
   it('defaults the contact choice to no', async () => {
-    await db.query("INSERT INTO public.jobvance_feedback_responses(context,outcome,reason) VALUES('manual','submitted','other')");
+    await db.query("INSERT INTO public.jobvance_feedback_responses(submission_id,context,outcome,reason) VALUES(gen_random_uuid(),'manual','submitted','other')");
     await db.exec('RESET ROLE;');
     expect((await db.query<{ contact_ok: boolean }>('SELECT contact_ok FROM public.jobvance_feedback_responses')).rows[0].contact_ok).toBe(false);
+  });
+});
+
+describe('a retry stores one answer: the submission id is required and unique', () => {
+  const code = async (action: () => Promise<unknown>) => { try { await action(); return null; } catch (error) { return (error as { code?: string }).code ?? 'unknown'; } };
+  it('requires a submission id', async () => {
+    await expect(db.query("INSERT INTO public.jobvance_feedback_responses(context,outcome,reason) VALUES('manual','submitted','other')")).rejects.toThrow(/null value in column "submission_id"/);
+    await expect(db.query("INSERT INTO public.jobvance_feedback_responses(submission_id,context,outcome,reason) VALUES('not-a-uuid','manual','submitted','other')")).rejects.toThrow(/invalid input syntax for type uuid/);
+  });
+  it('refuses a second row with the same id with a unique violation (23505), which the client counts as stored', async () => {
+    const id = randomUUID();
+    await insert({ submission_id: id, reason: 'price', price_band: 'free' });
+    expect(await code(() => insert({ submission_id: id, reason: 'price', price_band: 'free' }))).toBe('23505');
+    expect(await code(() => insert({ submission_id: id, reason: 'other' }))).toBe('23505');
+    expect(await asOwnerCount()).toBe(1);
+  });
+  it('a delayed first write followed by a retry leaves one row, in either order of arrival', async () => {
+    const id = randomUUID(), late = randomUUID();
+    await insert({ submission_id: id });
+    expect(await code(() => insert({ submission_id: id }))).toBe('23505');
+    // The retry reaches the table first, then the first write that had stalled arrives.
+    await insert({ submission_id: late, context: 'manual', reason: 'other' });
+    expect(await code(() => insert({ submission_id: late, context: 'manual', reason: 'other' }))).toBe('23505');
+    expect(await asOwnerCount()).toBe(2);
+  });
+  it('answers a retry with the unique violation even for a person who is at the daily limit, and still refuses a new row there', async () => {
+    const first = randomUUID();
+    await insert({ submission_id: first });
+    for (let index = 0; index < 9; index += 1) await insert();
+    expect(await code(() => insert({ submission_id: first }))).toBe('23505');
+    expect(await code(() => insert())).toBe('P0001');
+    expect(await asOwnerCount()).toBe(10);
+  });
+  it('lets a different person never see or store under someone else\'s id', async () => {
+    const id = randomUUID();
+    await insert({ submission_id: id });
+    await asUser(other);
+    expect(await code(() => insert({ submission_id: id }))).toBe('23505');
+    expect(await asOwnerCount()).toBe(1);
   });
 });
 
 describe('only the signed-in owner can add a row, and nobody but the server side can read one', () => {
   it('lets a person insert their own row but not another person\'s, and sets nothing the server owns', async () => {
     await asUser(owner);
-    await expect(db.query('INSERT INTO public.jobvance_feedback_responses(user_id,context,outcome,reason) VALUES($1,\'manual\',\'submitted\',\'other\')', [other])).rejects.toThrow(/permission denied/);
-    await expect(db.query('INSERT INTO public.jobvance_feedback_responses(created_at,context,outcome,reason) VALUES(now(),\'manual\',\'submitted\',\'other\')')).rejects.toThrow(/permission denied/);
-    await expect(db.query('INSERT INTO public.jobvance_feedback_responses(id,context,outcome,reason) VALUES(gen_random_uuid(),\'manual\',\'submitted\',\'other\')')).rejects.toThrow(/permission denied/);
+    await expect(db.query('INSERT INTO public.jobvance_feedback_responses(submission_id,user_id,context,outcome,reason) VALUES(gen_random_uuid(),$1,\'manual\',\'submitted\',\'other\')', [other])).rejects.toThrow(/permission denied/);
+    await expect(db.query('INSERT INTO public.jobvance_feedback_responses(submission_id,user_id,context,outcome,reason) VALUES(gen_random_uuid(),$1,\'manual\',\'submitted\',\'other\')', [owner])).rejects.toThrow(/permission denied/);
+    await expect(db.query('INSERT INTO public.jobvance_feedback_responses(submission_id,created_at,context,outcome,reason) VALUES(gen_random_uuid(),now(),\'manual\',\'submitted\',\'other\')')).rejects.toThrow(/permission denied/);
+    await expect(db.query('INSERT INTO public.jobvance_feedback_responses(submission_id,id,context,outcome,reason) VALUES(gen_random_uuid(),gen_random_uuid(),\'manual\',\'submitted\',\'other\')')).rejects.toThrow(/permission denied/);
+    expect(await asOwnerCount()).toBe(0);
   });
-  it('gives people no select, update or delete', async () => {
+  it('stores each row under the account that sent it, never the other one', async () => {
+    await insert({ context: 'manual', reason: 'other' });
+    await asUser(other);
+    await insert({ context: 'pricing_leave', step: '/pricing', reason: 'price' });
+    await db.exec('RESET ROLE;');
+    const rows = (await db.query<{ user_id: string; context: string }>('SELECT user_id, context FROM public.jobvance_feedback_responses ORDER BY context')).rows;
+    expect(rows).toEqual([{ user_id: owner, context: 'manual' }, { user_id: other, context: 'pricing_leave' }]);
+  });
+  it('gives people no select, update or delete on their own rows or anyone else\'s', async () => {
     await insert();
-    await expect(db.query('SELECT * FROM public.jobvance_feedback_responses')).rejects.toThrow(/permission denied/);
-    await expect(db.query('UPDATE public.jobvance_feedback_responses SET reason=\'other\'')).rejects.toThrow(/permission denied/);
-    await expect(db.query('DELETE FROM public.jobvance_feedback_responses')).rejects.toThrow(/permission denied/);
-    expect(await asOwnerCount()).toBe(1);
+    await asUser(other);
+    await insert();
+    for (const who of [owner, other]) {
+      await asUser(who);
+      await expect(db.query('SELECT * FROM public.jobvance_feedback_responses')).rejects.toThrow(/permission denied/);
+      await expect(db.query('SELECT count(*) FROM public.jobvance_feedback_responses')).rejects.toThrow(/permission denied/);
+      await expect(db.query('UPDATE public.jobvance_feedback_responses SET reason=\'other\'')).rejects.toThrow(/permission denied/);
+      await expect(db.query('DELETE FROM public.jobvance_feedback_responses')).rejects.toThrow(/permission denied/);
+    }
+    expect(await asOwnerCount()).toBe(2);
   });
   it('refuses a signed-out insert and any anonymous access', async () => {
     await db.exec('RESET ROLE; SET ROLE anon;');
@@ -118,7 +217,20 @@ describe('only the signed-in owner can add a row, and nobody but the server side
     await asUser(null);
     await expect(insert()).rejects.toThrow(/null value|row-level security|violates/);
   });
-  it('has row-level security on, one insert-only policy, and the three indexes', async () => {
+  it('grants insert on the answer columns only, nothing on the server-set ones, and nothing at all to anon or public', async () => {
+    await db.exec('RESET ROLE;');
+    const can = async (role: string, privilege: string, column?: string) => (await db.query<{ ok: boolean }>(
+      column ? 'SELECT has_column_privilege($1, $2, $3, $4) AS ok' : 'SELECT has_table_privilege($1, $2, $3) AS ok',
+      column ? [role, 'public.jobvance_feedback_responses', column, privilege] : [role, 'public.jobvance_feedback_responses', privilege])).rows[0].ok;
+    for (const column of ['submission_id', 'context', 'step', 'outcome', 'reason', 'price_band', 'job_family', 'contact_ok', 'app_version', 'session_id']) expect(await can('authenticated', 'INSERT', column), column).toBe(true);
+    for (const column of ['id', 'created_at', 'user_id']) expect(await can('authenticated', 'INSERT', column), column).toBe(false);
+    for (const privilege of ['SELECT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) expect(await can('authenticated', privilege), privilege).toBe(false);
+    for (const privilege of ['SELECT', 'INSERT', 'UPDATE', 'DELETE']) expect(await can('anon', privilege), `anon ${privilege}`).toBe(false);
+    for (const column of ['id', 'user_id', 'reason', 'contact_ok']) { expect(await can('anon', 'SELECT', column)).toBe(false); expect(await can('authenticated', 'SELECT', column)).toBe(false); expect(await can('authenticated', 'UPDATE', column)).toBe(false); }
+    // The migration does not touch service_role's privileges (Supabase grants them by default on new public tables; this stand-in database has no such default, so it is not asserted here).
+    expect(sql).not.toMatch(/service_role/);
+  });
+  it('has row-level security on, one insert-only policy, and the indexes', async () => {
     await db.exec('RESET ROLE;');
     expect((await db.query<{ relrowsecurity: boolean }>("SELECT relrowsecurity FROM pg_class WHERE oid='public.jobvance_feedback_responses'::regclass")).rows[0].relrowsecurity).toBe(true);
     const policies = (await db.query<{ policyname: string; cmd: string; roles: string }>("SELECT policyname,cmd,roles::text AS roles FROM pg_policies WHERE tablename='jobvance_feedback_responses'")).rows;
@@ -128,12 +240,17 @@ describe('only the signed-in owner can add a row, and nobody but the server side
     const indexes = (await db.query<{ indexdef: string }>("SELECT indexdef FROM pg_indexes WHERE tablename='jobvance_feedback_responses'")).rows.map(item => item.indexdef.replace(/\s+/g, ' '));
     expect(indexes.some(def => /\(created_at\)$/.test(def))).toBe(true);
     expect(indexes.some(def => /\(context, reason\)$/.test(def))).toBe(true);
+    expect(indexes.some(def => /UNIQUE INDEX .*\(submission_id\)$/.test(def))).toBe(true);
   });
-  it('cascades when the account is deleted', async () => {
+  it('cascades when the account is deleted, leaving everyone else\'s rows', async () => {
+    await insert();
+    await insert(dismissal());
+    await asUser(other);
     await insert();
     await db.exec('RESET ROLE;');
     await db.query('DELETE FROM auth.users WHERE id=$1', [owner]);
-    expect(await asOwnerCount()).toBe(0);
+    expect(await asOwnerCount()).toBe(1);
+    expect((await db.query<{ user_id: string }>('SELECT user_id FROM public.jobvance_feedback_responses')).rows[0].user_id).toBe(other);
   });
 });
 
@@ -147,19 +264,28 @@ describe('at most 10 rows per person per rolling day', () => {
   });
   it('counts only the last 24 hours', async () => {
     await db.exec('RESET ROLE;');
-    for (let index = 0; index < 10; index += 1) await db.query("INSERT INTO public.jobvance_feedback_responses(user_id,created_at,context,outcome,reason) VALUES($1, now() - interval '25 hours','manual','submitted','other')", [owner]);
+    for (let index = 0; index < 10; index += 1) await db.query("INSERT INTO public.jobvance_feedback_responses(submission_id,user_id,created_at,context,outcome,reason) VALUES(gen_random_uuid(),$1, now() - interval '25 hours','manual','submitted','other')", [owner]);
     await asUser(owner);
     await insert();
     await db.exec('RESET ROLE;');
-    for (let index = 0; index < 9; index += 1) await db.query("INSERT INTO public.jobvance_feedback_responses(user_id,created_at,context,outcome,reason) VALUES($1, now() - interval '23 hours','manual','submitted','other')", [owner]);
+    for (let index = 0; index < 9; index += 1) await db.query("INSERT INTO public.jobvance_feedback_responses(submission_id,user_id,created_at,context,outcome,reason) VALUES(gen_random_uuid(),$1, now() - interval '23 hours','manual','submitted','other')", [owner]);
     await asUser(owner);
     await expect(insert()).rejects.toThrow(/FEEDBACK_RATE_LIMIT/);
   });
-  it('is a definer function with an empty search path that people cannot call', async () => {
+  it('lets exactly one of two requests through at nine rows, however they are queued (PGlite runs them one after the other, not on two connections)', async () => {
+    for (let index = 0; index < 9; index += 1) await insert();
+    const results = await Promise.allSettled([insert(), insert()]);
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter(result => result.status === 'rejected')).toHaveLength(1);
+    expect(String((results.find(result => result.status === 'rejected') as PromiseRejectedResult).reason)).toMatch(/FEEDBACK_RATE_LIMIT/);
+    expect(await asOwnerCount()).toBe(10);
+  });
+  it('is a definer function with an empty search path, taking the per-person advisory lock, that people cannot call', async () => {
     await db.exec('RESET ROLE;');
-    const fn = (await db.query<{ prosecdef: boolean; proconfig: string[] }>("SELECT prosecdef, proconfig FROM pg_proc WHERE proname='jobvance_feedback_rate_limit'")).rows[0];
+    const fn = (await db.query<{ prosecdef: boolean; proconfig: string[]; prosrc: string }>("SELECT prosecdef, proconfig, prosrc FROM pg_proc WHERE proname='jobvance_feedback_rate_limit'")).rows[0];
     expect(fn.prosecdef).toBe(true);
     expect(fn.proconfig).toContain('search_path=""');
+    expect(fn.prosrc).toContain('pg_advisory_xact_lock(hashtextextended(NEW.user_id::text, 0))');
     await asUser(owner);
     await expect(db.query('SELECT public.jobvance_feedback_rate_limit()')).rejects.toThrow(/permission denied/);
   });
