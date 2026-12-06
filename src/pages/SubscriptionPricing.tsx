@@ -8,6 +8,7 @@ import { smoothBehavior } from '@/lib/motion';
 import { startPassCheckout } from '@/lib/pass-checkout';
 import { FAIR_USE_TAILORED_CVS_PER_DAY, FREE_TAILORED_CVS_PER_MONTH, isPassPlanKey, passPlan, passPlans, type PassPlanKey } from '@/lib/pass-plans';
 import LoopSubscriptionBilling from '@/components/LoopSubscriptionBilling';
+import { usePricingLeaveSurvey } from '@/lib/use-drop-off-surveys';
 
 const freeFeatures = [
   `${FREE_TAILORED_CVS_PER_MONTH} AI-tailored CVs a month when signed in`,
@@ -41,6 +42,8 @@ export default function SubscriptionPricing() {
   const requested = params.get('plan');
   const picked = isPassPlanKey(requested) ? requested : null;
   const [busy, setBusy] = useState<PassPlanKey | null>(null);
+  // The drop-off questionnaire's pricing_leave trigger: 15 s or more here and then a way out without choosing a plan or pass.
+  usePricingLeaveSurvey(!!busy);
   const [message, setMessage] = useState<{ kind: 'soon' | 'error'; text: string; plan: PassPlanKey } | null>(null);
   const messageRef = useRef<HTMLParagraphElement>(null);
   const scrolledFor = useRef<PassPlanKey | null>(null);

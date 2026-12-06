@@ -83,6 +83,37 @@ for (const path of ['/admin', '/admin2', '/admin2/ops?days=7', '/admin/users', '
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('X-Robots-Tag'), 'noindex, nofollow, noarchive');
 }
+// /feedback is the private questionnaire page. It is a client route like /dashboard, so a refresh, a pasted link or a return from sign-in
+// must get the app shell with the private robots header, not the 404 page. Each query variant is the same exact path.
+for (const path of ['/feedback', '/feedback?ctx=manual', '/feedback?ctx=pricing_leave']) {
+  for (const method of ['GET', 'HEAD']) {
+    const response = await request(path, { method });
+    assert.equal(response.status, 200, `${method} ${path} must serve the frontend, not the 404 page.`);
+    checkHeaders(response);
+    assert.match(response.headers.get('Content-Type'), /^text\/html/, `${method} ${path} must be HTML.`);
+    assert.equal(response.headers.get('Cache-Control'), 'no-cache');
+    assert.equal(response.headers.get('X-Robots-Tag'), 'noindex, nofollow, noarchive', `${method} ${path} must stay private.`);
+    assert.equal(Number(response.headers.get('Content-Length')), index.length, `${method} ${path} must advertise the built index length.`);
+    const body = Buffer.from(await response.arrayBuffer());
+    if (method === 'GET') assert.ok(body.equals(index), `GET ${path} must be the built index bytes.`);
+    else assert.equal(body.length, 0, `HEAD ${path} must have no body.`);
+  }
+}
+// Only the exact path is a client route: a longer name or a sub-path is still an unknown page, and a trailing slash goes to the canonical address.
+for (const path of ['/feedbackx', '/feedback/anything', '/feedback/anything?ctx=manual', '/feedback.html', '/feedbacks']) {
+  for (const method of ['GET', 'HEAD']) {
+    const response = await request(path, { method });
+    assert.equal(response.status, 404, `${method} ${path} must stay a 404.`);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    checkHeaders(response);
+    if (method === 'HEAD') assert.equal(await response.text(), '');
+  }
+}
+for (const [path, target] of [['/feedback/', '/feedback'], ['/feedback/?ctx=manual', '/feedback?ctx=manual']]) {
+  const response = await request(path);
+  assert.equal(response.status, 308, `${path} must redirect to the canonical address.`);
+  assert.equal(response.headers.get('Location'), target);
+}
 assert.equal((await request('/')).headers.get('X-Robots-Tag'), null, 'Public marketing remains indexable.');
 const decodedBeforePages=worker.decodedAssets;
 for(const page of publicRender.pages){
@@ -164,6 +195,10 @@ const sitemap=await (await request('/sitemap.xml')).text();
 assert.equal((sitemap.match(/<url>/g)??[]).length,publicRender.pages.filter(page=>page.kind!=='check').length);
 assert.ok(!sitemap.includes('https://jobvance.io/pilot'));
 assert.ok(!publicRender.pages.some(page=>page.path==='/pilot'));
+// The private questionnaire page is a client-only path: listed there, never a public/prerendered page, never in the sitemap.
+assert.ok(publicRender.clientOnlyPaths.includes('/feedback'), '/feedback must be in the private client-only path list.');
+assert.ok(!publicRender.pages.some(page=>page.path.startsWith('/feedback')), '/feedback must not be a prerendered public page.');
+assert.ok(!sitemap.includes('/feedback'), '/feedback must not be in the public sitemap.');
 const home=await (await request('/')).text();
 const homeGuides=[...new Set([...home.matchAll(/href="(\/guides\/[^"?#]+)"/g)].map(match=>match[1]))];
 assert.equal(homeGuides.length,10,'Ten article links must be in the actual initial HTML.');

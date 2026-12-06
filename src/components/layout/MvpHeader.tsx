@@ -7,6 +7,7 @@ import { clearLoopWorkingDraft } from '@/lib/loop-draft-memory';
 import { BRAND_MARK } from '@/lib/brand-mark';
 import { accountDestination, peekLoopReturn } from '@/lib/account-return';
 import { adAttributionQuery } from '@/lib/meta-pixel';
+import GiveFeedbackButton from '@/components/GiveFeedbackButton';
 
 const brandInner = <>
   <span className="jv-brand-mark" aria-hidden="true"><svg viewBox={BRAND_MARK.viewBox} fill="none"><g transform={BRAND_MARK.transform} stroke="currentColor" strokeWidth={BRAND_MARK.variants.small.stroke} strokeLinecap="round" strokeLinejoin="round"><path d={BRAND_MARK.hook} /><path d={BRAND_MARK.bar} /><circle cx={BRAND_MARK.dot.cx} cy={BRAND_MARK.dot.cy} r={BRAND_MARK.variants.small.dotRadius + BRAND_MARK.knockoutExtra} fill="var(--mark-tile)" stroke="none" /><circle cx={BRAND_MARK.dot.cx} cy={BRAND_MARK.dot.cy} r={BRAND_MARK.variants.small.dotRadius} fill="var(--jv-signal)" stroke="none" /></g></svg></span>
@@ -123,6 +124,7 @@ export default function MvpHeader() {
     <span className="jv-sr-only" role="status">Checking account…</span>
   </> : user ? <>
     <Link to="/loop" className="jv-btn jv-btn--primary jv-btn--sm">My Automated Job Loop</Link>
+    {!onEntry && <GiveFeedbackButton className="jv-btn jv-btn--ghost jv-btn--sm" />}
     <button type="button" className="jv-btn jv-btn--ghost jv-btn--sm" disabled={busy} aria-busy={busy || undefined} onClick={async () => {
       setBusy(true);setError("");
       try { await signOut(); clearLoopWorkingDraft(); client.clear(); setOpenPath(null); }

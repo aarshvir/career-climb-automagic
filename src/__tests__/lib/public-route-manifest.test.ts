@@ -22,6 +22,14 @@ describe('public search routes remain distinct and exclude private state',()=>{
     for(const location of locations){expect(location).not.toContain('?');expect(location).not.toContain('#');}
     expect(sitemap).toContain('<loc>https://jobvance.io/guides/cv-check-without-ai</loc><lastmod>2026-11-05</lastmod>');
   });
+  it('keeps the drop-off questionnaire page private: a client-only path, never a public page or a sitemap entry',()=>{
+    // The production host serves the app shell only for listed client paths and returns 404 for anything else, so /feedback has to be listed.
+    expect(clientOnlyPaths).toContain('/feedback');
+    expect(clientOnlyPaths).toContain('/onboarding');
+    expect(publicPages.some(page=>page.path.startsWith('/feedback'))).toBe(false);
+    expect(publicSitemap()).not.toContain('/feedback');
+    expect(routeRedirects['/feedback']).toBeUndefined();
+  });
   it('lists the public CV Check page for search while the account-gated check stays out',()=>{
     expect(publicPages.find(page=>page.path==='/cv-check')?.kind).toBe('landing');
     expect(publicSitemap()).toContain('<loc>https://jobvance.io/cv-check</loc>');
