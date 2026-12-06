@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { readFileSync } from 'node:fs';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import DropOffSurvey, { type DropOffSurveyProps } from '@/components/DropOffSurvey';
@@ -243,6 +244,16 @@ describe('focus and the page around it', () => {
     choose('Send');
     await waitFor(() => expect(screen.getByRole('status')).toHaveFocus());
     document.getElementById('before')?.remove();
+  });
+  it('starts each new screen of the sheet at its top, and keeps the title row and the action row in view while a long list scrolls', async () => {
+    show();
+    const sheet = await screen.findByRole('dialog');
+    const scrollTo = vi.fn(); (sheet as unknown as { scrollTo: unknown }).scrollTo = scrollTo;
+    choose('Something else');
+    await waitFor(() => expect(scrollTo).toHaveBeenCalledWith(0, 0));
+    const css = readFileSync('src/components/DropOffSurvey.css', 'utf8');
+    expect(css).toMatch(/.ds-sheet .ds-actions {[^}]*position: sticky; bottom: 0/);
+    expect(css).toMatch(/.ds-sheet .ds-head {[^}]*position: sticky; top: 0/);
   });
   it('is usable at 320 px: the sheet has no fixed width beyond the screen and the options wrap', () => {
     show();

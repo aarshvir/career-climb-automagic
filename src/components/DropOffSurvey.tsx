@@ -37,7 +37,7 @@ export default function DropOffSurvey({ context, variant, userId, step = null, o
   const [contact, setContact] = useState(false);
   const [sending, setSending] = useState(false);
   const [failed, setFailed] = useState(false);
-  const opener = useRef<HTMLElement | null>(null);
+  const opener = useRef<HTMLElement | null>(null), sheet = useRef<HTMLDivElement>(null);
   // Where focus was when the survey opened, so a dialog can give it back (Radix only returns focus to a trigger, and this one has none).
   useLayoutEffect(() => { opener.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null; }, []);
   const finished = useRef(false), mounted = useRef(true), heading = useRef<HTMLHeadingElement>(null), thanks = useRef<HTMLParagraphElement>(null), moved = useRef(false);
@@ -49,6 +49,7 @@ export default function DropOffSurvey({ context, variant, userId, step = null, o
   useEffect(() => {
     if (!moved.current && screen === 'reason') return;
     moved.current = true;
+    sheet.current?.scrollTo?.(0, 0);   // a new screen starts at its top, whatever the long list before it was scrolled to
     (screen === 'thanks' ? thanks.current : heading.current)?.focus();
   }, [screen]);
 
@@ -115,7 +116,7 @@ export default function DropOffSurvey({ context, variant, userId, step = null, o
     return <Dialog.Root open onOpenChange={open => { if (!open) closeRequested(); }}>
       <Dialog.Portal>
         <Dialog.Overlay className="ds-overlay" />
-        <Dialog.Content className="ds-sheet" data-analytics="off" aria-labelledby={titleId} aria-describedby={undefined} onCloseAutoFocus={event => { event.preventDefault(); if (opener.current?.isConnected) opener.current.focus(); }} onOpenAutoFocus={event => { event.preventDefault(); heading.current?.focus(); }}>
+        <Dialog.Content ref={sheet} className="ds-sheet" data-analytics="off" aria-labelledby={titleId} aria-describedby={undefined} onCloseAutoFocus={event => { event.preventDefault(); if (opener.current?.isConnected) opener.current.focus(); }} onOpenAutoFocus={event => { event.preventDefault(); heading.current?.focus(); }}>
           <div className="ds-head">
             {screen === 'thanks' ? <Dialog.Title id={titleId} className="ds-title">Thank you</Dialog.Title> : <Dialog.Title id={titleId} ref={heading} tabIndex={-1} className="ds-title">{heading_}</Dialog.Title>}
             <Dialog.Close className="ds-x" aria-label="Close" disabled={sending}><X aria-hidden="true" size={18} /></Dialog.Close>
