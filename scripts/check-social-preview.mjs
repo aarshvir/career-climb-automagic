@@ -33,8 +33,21 @@ function verify(html, title) {
 const manifest = JSON.parse(await readFile(resolve(root, 'dist/.prerender/manifest.json'), 'utf8'));
 for (const page of manifest.pages) {
   const response = await worker.fetch(new Request(`https://jobvance.io${page.path}`));
-  assert.equal(response.status, 200); verify(await response.text(), page.title);
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  verify(html, page.title);
+  if (page.path === '/cv-check') {
+    const description = meta(html, 'description');
+    assert.match(description, /one CV line.*before signing up/i);
+    assert.match(description, /free account.*up to 40 requirements/i);
+    for (const key of ['og:description', 'twitter:description']) assert.equal(meta(html, key), description);
+  }
 }
+const discovery = await worker.fetch(new Request('https://jobvance.io/llms.txt'));
+assert.equal(discovery.status, 200);
+const cvEntry = (await discovery.text()).split('\n').find(line => line.includes('](https://jobvance.io/cv-check)'));
+assert.ok(cvEntry, 'The product directory must name the public CV Check.');
+assert.match(cvEntry, /one CV line.*before signing up.*free account.*full check/i);
 const onboarding = await worker.fetch(new Request('https://jobvance.io/onboarding'));
 assert.equal(onboarding.status, 200);
 const onboardingHtml = await onboarding.text();
