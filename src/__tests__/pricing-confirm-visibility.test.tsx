@@ -1,7 +1,8 @@
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { readFileSync } from 'node:fs';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Focus and scroll behaviour of the Pricing confirmation (consent and Continue), the pass cards and their messages.
@@ -204,6 +205,52 @@ describe('One-time passes: picked card and messages (F1 for passes, F2)', () => 
   const failure = (status: number, payload: Record<string, unknown>) => ({ data: null, error: Object.assign(new Error('Edge Function returned a non-2xx status code'), { context: new Response(JSON.stringify(payload), { status, headers: { 'Content-Type': 'application/json' } }) }) });
   const passes = (path = '/pricing') => render(<MemoryRouter initialEntries={[path]}><SubscriptionPricing /></MemoryRouter>);
   const passScrolls = () => scrolls.filter(call => call.el.tagName === 'SECTION');
+
+  function passReturn(search: string) {
+    render(<MemoryRouter initialEntries={['/auth']}>
+      <Routes>
+        <Route path="/auth" element={<Link replace to={'/pricing' + search}>Finish sign in</Link>} />
+        <Route path="/pricing" element={<main><h1 tabIndex={-1}>Plans</h1><SubscriptionPricing /></main>} />
+      </Routes>
+    </MemoryRouter>);
+    fireEvent.click(screen.getByText('Finish sign in'));
+  }
+  it.each([['sprint_7d', 'Sprint'], ['search_30d', 'Job Search'], ['move_90d', 'Career Move']])(
+    'returns from sign-in to the %s heading, one Tab before Buy', async (key, name) => {
+      const keyboard = userEvent.setup();
+      passReturn('?plan=' + key);
+      screen.getByRole('heading', { name: 'Plans' }).focus();
+      const title = screen.getByRole('heading', { name });
+      await waitFor(() => expect(title).toHaveFocus());
+      expect(passScrolls()).toHaveLength(1);
+      await keyboard.tab();
+      expect(screen.getByRole('button', { name: 'Buy ' + name })).toHaveFocus();
+      await settle();
+      expect(passScrolls()).toHaveLength(1);
+      expect(m.invoke).not.toHaveBeenCalled();
+      expect(m.open).not.toHaveBeenCalled();
+    },
+  );
+
+  it('leaves focus with someone who moved to a different control before the return frame', async () => {
+    passReturn('?plan=sprint_7d');
+    const other = screen.getByRole('button', { name: 'Buy Career Move' });
+    other.focus();
+    await settle();
+    expect(other).toHaveFocus();
+    expect(passScrolls()).toHaveLength(0);
+  });
+
+  it.each(['?plan=sprint_7d&checkout=cancelled', '?plan=unrecognized', '', '#one-time-passes'])(
+    'does not focus an offer on other arrivals (%s)', async search => {
+      passReturn(search);
+      const title = screen.getByRole('heading', { name: 'Plans' });
+      title.focus();
+      await settle();
+      expect(title).toHaveFocus();
+      expect(m.invoke).not.toHaveBeenCalled();
+    },
+  );
 
   it('scrolls the picked pass card into view once when ?plan= is present', async () => {
     const view = passes('/pricing?plan=move_90d');

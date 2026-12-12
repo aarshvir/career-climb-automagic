@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link, useLocation, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigationType, useSearchParams } from 'react-router-dom';
 import { ArrowRight, Check, Plus } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { currentOffer } from '@/lib/current-offer';
@@ -38,9 +38,12 @@ export default function SubscriptionPricing() {
   const { user } = useAuth();
   const [params] = useSearchParams();
   // The CV Check's "See passes from $9" link names this section; the page opens it (RouteNavigation then scrolls to it and focuses it). An ordinary visit has no fragment and stays closed.
-  const passesRequested = useLocation().hash === '#one-time-passes';
+  const { hash } = useLocation();
+  const passesRequested = hash === '#one-time-passes';
+  const navigation = useNavigationType();
   const requested = params.get('plan');
   const picked = isPassPlanKey(requested) ? requested : null;
+  const passReturn = !!user && navigation === 'REPLACE' && !hash && params.size === 1;
   const [busy, setBusy] = useState<PassPlanKey | null>(null);
   // The drop-off questionnaire's pricing_leave trigger: 15 s or more here and then a way out without choosing a plan or pass.
   usePricingLeaveSurvey(!!busy);
@@ -50,9 +53,24 @@ export default function SubscriptionPricing() {
   // A pass picked before sign-in comes back here: bring that card into view once. An ordinary visit has no ?plan= and never scrolls.
   useEffect(() => {
     if (!picked || scrolledFor.current === picked) return;
+    const heading = document.getElementById(`pricing-${picked}`);
+    const card = heading?.closest('section');
+    if (passReturn && heading && card) {
+      // RouteNavigation first focuses the page title. Leave the next Tab on the
+      // chosen pass, without ever putting focus directly on a payment button.
+      const frame = requestAnimationFrame(() => {
+        scrolledFor.current = picked;
+        const current = document.activeElement;
+        if (!heading.isConnected || (current !== document.body && current !== document.querySelector('main h1'))) return;
+        heading.focus({ preventScroll: true });
+        // A long smooth pan can finish at the old position after billing status loads.
+        card.scrollIntoView?.({ block: 'start', behavior: 'instant' });
+      });
+      return () => cancelAnimationFrame(frame);
+    }
     scrolledFor.current = picked;
-    document.getElementById(`pricing-${picked}`)?.closest('section')?.scrollIntoView?.({ block: 'start', behavior: smoothBehavior() });
-  }, [picked]);
+    card?.scrollIntoView?.({ block: 'start', behavior: smoothBehavior() });
+  }, [picked, passReturn]);
   // The refusal or error is shown inside the tapped card, under its button; keep it on screen on a phone.
   useEffect(() => { if (message) messageRef.current?.scrollIntoView?.({ block: 'nearest', behavior: smoothBehavior() }); }, [message]);
 
@@ -88,7 +106,7 @@ export default function SubscriptionPricing() {
         </section>
         {passPlans.map(plan => <section key={plan.key} className={`pricing-card pricing-tier${plan.badge === 'Best value' ? ' pricing-tier--featured' : ''}${picked === plan.key ? ' pricing-tier--picked' : ''}`} aria-labelledby={`pricing-${plan.key}`}>
           <p className="jv-caption">{plan.badge ?? `${plan.days} days · one-time`}</p>
-          <h3 id={`pricing-${plan.key}`}>{plan.name}</h3>
+          <h3 id={`pricing-${plan.key}`} tabIndex={passReturn && picked === plan.key ? -1 : undefined}>{plan.name}</h3>
           <p className="pricing-price"><span className="pricing-amount">${plan.price}</span><span className="pricing-unit">One-time · {plan.days} days</span></p>
           <p className="pricing-desc">{plan.note}</p>
           <ul>
