@@ -22,7 +22,7 @@ describe('public CV Check page', () => {
     expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Check your CV against a job ad, requirement by requirement');
     for (const link of screen.getAllByRole('link', { name: /Start the free CV check/ })) expect(link).toHaveAttribute('href', '/check');
-    expect(screen.getByText(/You need a free Jobvance account to open the check\./)).toBeInTheDocument();
+    expect(screen.getByText(/You need a free Jobvance account to open the full check\./)).toBeInTheDocument();
   });
 
   it('shows what the real engine returns for the invented example, never typed-in outcomes', () => {

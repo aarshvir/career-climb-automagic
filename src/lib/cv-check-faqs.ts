@@ -2,7 +2,7 @@ import { FAIR_USE_TAILORED_CVS_PER_DAY, FREE_TAILORED_CVS_PER_MONTH, passPlans }
 import { subscriptionPlans } from './subscription-plans';
 
 /** Date the facts on the public CV Check page were last compared with the product. Update it whenever the copy or the limits change. */
-export const FACTS_CHECKED = '5 November 2026';
+export const FACTS_CHECKED = '12 December 2026';
 
 export const cheapestPassPrice = Math.min(...passPlans.map(plan => plan.price));
 export { FREE_TAILORED_CVS_PER_MONTH };
@@ -14,7 +14,7 @@ export const cvCheckCostText = `A free account includes unlimited comparisons wi
 
 /** One list feeds the visible FAQ and the page's FAQPage data, so they always say the same thing. */
 export const cvCheckFaqs: [string, string][] = [
-  ['Do I need an account to use the CV check?', 'Yes, a free one. Comparing without AI has no limit, and editing and downloads are free.'],
+  ['Do I need an account to use the CV check?', 'You can preview one requirement before signing up. The full check needs a free account. Comparing without AI has no limit, and editing and downloads are free.'],
   ['What does the check show me?', 'Up to the first 40 parsed requirements in English, one of four outcomes (Covered, Partly covered, Not shown in your CV, Needs your judgment) and the closest line from your CV with its line number. Additional and omitted passages remain available for review.'],
   ['Why is there no match percentage or ATS score?', 'A percentage hides which requirement is missing and differs between tools. Jobvance shows the requirement and the CV line behind it. It is a guide to what to strengthen, not a hiring prediction.'],
   ['Does my CV leave my device?', 'Your file stays on your device and comparing without AI runs entirely on it. AI tailoring sends your CV text, job description, job title and company name through OpenRouter to the AI model provider. If you choose to improve the CV with your answers, your confirmed answers and their CV-line references are sent too. Saving a check to your Jobvance account is optional; see the privacy page for how your information is handled.'],

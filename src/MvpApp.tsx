@@ -67,6 +67,13 @@ function ProtectedCvCheck() {
   const { search } = useLocation();
   if (authError) return <main className="p-8"><p role="alert">Your sign-in could not be restored.</p><button onClick={retryConnection}>Retry sign-in recovery</button><p><Link to="/auth?next=%2Fcheck">Open sign-in</Link></p></main>;
   if (loading) return <p className="p-8" role="status">Opening your CV Check…</p>;
+  // The existing Instagram profile link points at /check. Only that signed-out
+  // entry gets the public preview. Its full-check action has no campaign query.
+  const tags = new URLSearchParams(search);
+  if (!user && tags.get('utm_source') === 'ig' && tags.get('utm_medium') === 'social' &&
+    tags.get('utm_content') === 'link_in_bio' && !tags.has('utm_campaign')) {
+    return <Navigate to="/cv-check?utm_source=ig&utm_medium=social&utm_content=link_in_bio" replace />;
+  }
   // Ad campaign tags (and only those) survive the sign-up redirect, as they do from /onboarding, so the visit stays attributed.
   return user ? <CvCheck key={user.id} /> : <Navigate to={`/auth?mode=signup&next=%2Fcheck${adAttributionQuery(search)}`} replace />;
 }

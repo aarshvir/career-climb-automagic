@@ -1,4 +1,31 @@
-/* Public CV Check page: reuses the product page rails; only the example table, glance list and outcome badges are new. */
+/* Both actions stay visible and labelled on narrow screens. */
+.product-page--cvcheck .cvl-hero { display:grid; padding:32px 0 48px; gap:24px; text-align:left; align-items:start; grid-template-columns:minmax(0,1fr); }
+.product-page--cvcheck .cvl-headline h1 { font-size:clamp(1.75rem, 3.6vw, 3.35rem); line-height:1.09; margin:12px 0 0; max-width:22ch; text-wrap:balance; }
+.cvl-hero .cvl-preview { padding:clamp(16px, 3vw, 30px); background:white; border:1px solid var(--jv-line); border-radius:20px; box-shadow: 0 12px 44px rgb(var(--jv-brand-rgb) / .09); display:grid; gap:12px; grid-template-columns:minmax(0,1fr); color:var(--jv-ink); }
+.cvl-hero .cvl-preview-top { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px 12px; }
+.cvl-hero :is(.cvl-preview,.cvl-next) h2 { font-size:1.25rem; font-weight:650; line-height:1.25; margin:0; letter-spacing:-.02em; }
+.cvl-hero .cvl-next p { margin:10px 0 0; max-width:52ch; }
+.cvl-preview .cvl-text, .cvl-next .cvl-note a { text-decoration:underline; text-underline-offset:3px; color:var(--jv-brand); font-weight:600; }
+.cvl-preview .cvl-text { padding:5px 0; font-size:1rem; cursor:pointer; min-height:38px; }
+.cvl-hero .cvl-preview p { margin:0; font-size:1rem; line-height:1.45; }
+.cvl-hero .cvl-preview .cvl-small { font-size:.9375rem; color:var(--jv-ink-2); }
+.cvl-hero .cvl-preview label { font-size:1rem; margin:4px 0 -6px; font-weight:600; }
+.cvl-hero .cvl-preview textarea { width:100%; font:inherit; font-size:1rem; line-height:1.4; color:inherit; background:#fff; border:1px solid #9298aa; padding:10px 12px; resize:vertical; min-height:72px; border-radius:10px; scroll-margin-top:110px; }
+.cvl-hero .cvl-preview textarea::placeholder { color:#606577; opacity:1; }
+.cvl-hero .cvl-preview :is(textarea,button,.cvl-result):focus-visible { outline:3px solid var(--jv-brand); outline-offset:3px; }
+.cvl-hero .cvl-preview .jv-btn { margin:4px 0 0; width:100%; min-height:46px; }
+.cvl-hero .cvl-result { padding:16px; background:rgb(var(--jv-brand-rgb) / .06); border-radius:12px; display:grid; gap:7px; scroll-margin:96px 0; overflow-wrap:anywhere; }
+.cvl-hero .cvl-result strong { color:var(--jv-brand); }
+@media (min-width: 920px) {
+  .product-page--cvcheck .cvl-hero { grid-template-columns:1fr 1fr; column-gap:6%; padding-top:64px; align-content:center; }
+  .cvl-hero .cvl-headline { align-self:end; }
+  .cvl-hero .cvl-preview { grid-column:2; grid-row:1 / span 2; align-self:center; }
+}
+@media (max-width: 480px) {
+  .product-page--cvcheck .cvl-hero { gap:18px; padding-top:20px; }
+  .cvl-hero .cvl-preview { gap:9px; }
+  .cvl-hero .cvl-preview textarea { min-height:92px; }
+}
 .product-page--cvcheck .cvl-note { margin: 14px 0 0; color: var(--jv-ink-2); font-size: var(--t-small, 0.9rem); max-width: 60ch; }
 .product-page--cvcheck .cvl { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
 .product-page--cvcheck .cvl p, .product-page--cvcheck .cvl li { max-width: 68ch; line-height: 1.6; }

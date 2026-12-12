@@ -117,7 +117,7 @@ describe('Automated Job Loop first homepage', () => {
     const starts = screen.getAllByRole('link', { name: 'Start my search' });
     expect(starts).toHaveLength(4);
     for (const link of starts) expect(link).toHaveAttribute('href', '/onboarding');
-    for (const link of screen.getAllByRole('link', { name: /Try the free CV Check/ })) expect(link).toHaveAttribute('href', '/check');
+    for (const link of screen.getAllByRole('link', { name: /Try the free CV Check/ })) expect(link).toHaveAttribute('href', '/cv-check');
     for (const link of screen.getAllByRole('link')) expect(link.getAttribute('href')).not.toContain('audience=');
     const lead = screen.getByText(/runs in the background and finds the best-matching jobs/, { selector: '.jv-hero-lead' });
     expect(lead).toHaveTextContent('Choose your roles and locations once');

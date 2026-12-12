@@ -4,6 +4,7 @@ import { ArrowRight, Plus } from 'lucide-react';
 import './ProductPage.css';
 import './JobLoop.css';
 import './CvCheckLanding.css';
+import CvLinePreview from './CvLinePreview';
 import { analyzeCvEvidence } from '@/lib/cv-evidence';
 import { evidenceStatusLabels } from '@/lib/evidence-labels';
 import { cheapestPassPrice, cvCheckCostText, cvCheckFaqs, FACTS_CHECKED, FREE_TAILORED_CVS_PER_MONTH } from '@/lib/cv-check-faqs';
@@ -39,15 +40,21 @@ export default function CvCheckLanding() {
   return <main className="product-page product-page--cvcheck jv-rails">
     <Helmet><title>{meta?.title}</title><meta name="description" content={meta?.description} />{meta && <link rel="canonical" href={SITE_ORIGIN + meta.path} />}<meta property="og:title" content={meta?.title} /><meta property="og:description" content={meta?.description} />{meta && <meta property="og:url" content={SITE_ORIGIN + meta.path} />}<meta property="og:type" content="website" /><script type="application/ld+json">{JSON.stringify(faqSchema).replace(/</g, '\\u003c')}</script></Helmet>
     <div className="jv-page product-inner">
-      <header className="jv-page-head product-page-heading">
-        <p className="jv-caption">Free CV Check</p>
-        <h1 className="jv-page-title jv-enter-h1">Check your CV against a job ad, requirement by requirement</h1>
-        <p className="jv-lead product-page-intro">Add your CV and one job ad. Jobvance compares up to the first 40 parsed requirements in English and marks them {evidenceStatusLabels.direct}, {evidenceStatusLabels.partial}, {evidenceStatusLabels.missing} or {evidenceStatusLabels.review}, with the closest line from your CV beside each outcome. There is no fit percentage. You need a free Jobvance account to open the check.</p>
-        <div className="jv-page-actions">
-          <Link to="/check" className="jv-btn jv-btn--primary jv-btn--lg">Start the free CV check<ArrowRight aria-hidden="true" /></Link>
-          <Link to="/privacy" className="jv-link"><span>How your CV is handled</span><ArrowRight aria-hidden="true" /></Link>
+      <header className="jv-page-head product-page-heading cvl-hero">
+        <div className="cvl-headline">
+          <p className="jv-caption">Free CV Check</p>
+          <h1 className="jv-page-title jv-enter-h1">Check your CV against a job ad, requirement by requirement</h1>
         </div>
-        <p className="cvl-note">Free account. Comparing without AI has no limit and runs on your device. AI tailoring is optional, and {FREE_TAILORED_CVS_PER_MONTH} AI-tailored CVs a month are free when AI tailoring is available.</p>
+        <CvLinePreview />
+        <div className="cvl-next">
+          <h2>Ready to check the whole job ad?</h2>
+          <p>You need a free Jobvance account to open the full check. Compare up to 40 requirements at a time and see the closest lines from your CV.</p>
+          <div className="jv-page-actions">
+            <Link to="/check" className="jv-btn jv-btn--primary jv-btn--lg">Start the free CV check<ArrowRight aria-hidden="true" /></Link>
+            <Link to="/privacy" className="jv-link"><span>How your CV is handled</span><ArrowRight aria-hidden="true" /></Link>
+          </div>
+          <p className="cvl-note">Unlimited comparisons without AI. {FREE_TAILORED_CVS_PER_MONTH} free AI-tailored CVs a month when available. <Link to="/pricing#one-time-passes" data-analytics-label="See one-time CV tailoring passes">See one-time passes from US${cheapestPassPrice}</Link></p>
+        </div>
       </header>
 
       <div className="product-main-content cvl">

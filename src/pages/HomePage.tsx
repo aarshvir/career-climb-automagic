@@ -37,7 +37,7 @@ export default function HomePage() {
           <p className="jv-hero-lead jv-enter" style={delay(60)}>Choose your roles and locations once. <span className="jv-nb">Automated Job Loop</span> runs in the background and finds the best-matching jobs for you, with tailored, role-specific CVs built for a high ATS match.</p>
           <div className="jv-hero-actions jv-enter" style={delay(140)}>
             <StartLink size="lg" className="jv-hero-cta">Start my search</StartLink>
-            <TextLink to="/check">Try the free CV Check</TextLink>
+            <TextLink to="/cv-check">Try the free CV Check</TextLink>
           </div>
           <div className="jv-hero-note jv-enter" style={delay(180)}><PriceNote /></div>
           <div className="jv-built-for jv-enter" style={delay(220)}><span>Built for</span><div><Link to="/for-students">Students and graduates</Link><Link to="/for-mba">MBA career pivots</Link><Link to="/for-career-switchers">Busy professionals</Link></div></div>
@@ -114,7 +114,7 @@ export default function HomePage() {
       <div className="jv-check-copy" data-reveal>
         <h2 id="home-check-title"><span className="jv-h-line">One job in mind?</span> <span className="jv-h-line">Check your CV free.</span></h2>
         <p>Add your CV and a job ad. Review suggested changes, then download.</p>
-        <StartLink to="/check" variant="secondary">Try the free CV Check</StartLink>
+        <StartLink to="/cv-check" variant="secondary">Try the free CV Check</StartLink>
       </div>
       <div className="jv-check-example" aria-hidden="true" data-reveal>
         <span className="jv-badge">Example</span>
