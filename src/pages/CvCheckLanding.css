@@ -18,7 +18,8 @@
 .cvl-hero .cvl-result strong { color:var(--jv-brand); }
 .cvl-hero .cvl-result summary { display:list-item; cursor:pointer; color:var(--jv-brand); font-size:1rem; font-weight:600; line-height:1.5; padding:10px 0; }
 .cvl-hero .cvl-result summary:focus-visible { outline:3px solid var(--jv-brand); outline-offset:3px; }
-.cvl-hero .cvl-result details p + p { margin-top:6px; }
+.cvl-hero .cvl-result table { width:100%; table-layout:fixed; margin-bottom:8px; border-collapse:collapse; }
+.cvl-hero .cvl-result :is(th,td) { text-align:left; vertical-align:top; padding:5px 6px 5px 0; border-bottom:1px solid var(--jv-line); }
 @media (min-width: 920px) {
   .product-page--cvcheck .cvl-hero { grid-template-columns:1fr 1fr; column-gap:6%; padding-top:64px; align-content:center; }
   .cvl-hero .cvl-headline { align-self:end; }

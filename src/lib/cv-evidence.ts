@@ -360,6 +360,34 @@ function withoutContactDetails(text: string): string {
     .replace(/\+\d(?:[\s().-]*\d){7,}/g, ' ');
 }
 
+/** Presentation only. Keep the first spelling of each term in the quoted
+ * evidence, never the scorer’s internal label (e.g. "produce" for "wrote").
+ * Omit a pair if either side cannot be traced to the displayed excerpts. */
+export function previewWording(match: EvidenceRequirement) {
+  function spellings(excerpts: string[]) {
+    const words = new Map<string, string>();
+    for (const excerpt of excerpts) {
+      // Keep the phrases folded by tokens() together, including Power BI.
+      const forms = withoutContactDetails(excerpt).match(/\b(?:(?:microsoft|ms)\s+excel|power\s+bi|direct\s+reports?|amazon\s+web\s+services|google\s+cloud\s+platform)\b|\.net\b|[a-z][a-z0-9]*(?:\+\+|#)?(?:[.-][a-z0-9]+)*/gi) ?? [];
+      for (const form of forms) {
+        const terms = tokens(form);
+        // tokens() splits ordinary hyphenated compounds, but retains non-SQL and Objective-C.
+        const parts = terms.length > 1 ? form.split('-') : [form];
+        terms.forEach((term, i) => {
+          if (parts[i] && !words.has(term)) words.set(term, parts[i]);
+        });
+      }
+    }
+    return words;
+  }
+  const job = spellings([match.vacancyQuote]);
+  const cv = spellings(match.evidence.map(item => item.cvQuote));
+  return match.matchedTerms.flatMap(term => {
+    const left = job.get(term), right = cv.get(term);
+    return left && right ? [{ term, job: left, cv: right }] : [];
+  });
+}
+
 function contactOnly(text: string, skillsContext = false): boolean {
   const content = withoutContactDetails(text);
   if (content === text) return false;

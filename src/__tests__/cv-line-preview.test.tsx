@@ -11,6 +11,37 @@ const type = (element: HTMLElement, value: string) => fireEvent.change(element, 
 const compare = () => fireEvent.click(screen.getByText('Compare wording'));
 
 describe('local CV excerpt preview', () => {
+  it('shows the words in each excerpt instead of an internal synonym such as produce', () => {
+    render(<CvLinePreview />);
+    type(job(), 'Prepare weekly sales reports.');
+    type(line(), 'Prepared the weekly sales report in Excel.');
+    compare();
+    expect(screen.getByRole('group', { name: 'Covered' })).toHaveFocus();
+    fireEvent.click(screen.getByText('Shared terms (4)'));
+    const table = screen.getByRole('table', { name: 'Wording compared' });
+    expect(within(table).getAllByRole('row').map(row =>
+      Array.from(row.children, cell => cell.textContent))).toEqual([
+      ['Job', 'CV line'], ['Prepare', 'Prepared'], ['weekly', 'weekly'], ['sales', 'sales'], ['reports', 'report'],
+    ]);
+    expect(table).not.toHaveTextContent(/produce|excel/i);
+  });
+  it.each([
+    ['Build Python dashboards.', 'Built Python dashboards.', 'Build', 'Built'],
+    ['Experience using Power BI.', 'I used PowerBI and Excel.', 'Power BI', 'PowerBI'],
+    ['Experience with AWS.', 'I use Amazon Web Services.', 'AWS', 'Amazon Web Services'],
+    ['Experience with JS.', 'I use JavaScript.', 'JS', 'JavaScript'],
+    ['Experience with C++.', 'I use C++.', 'C++', 'C++'],
+    ['Lead the forecasting process.', 'Supported demand-forecasting projects.', 'forecasting', 'forecasting'],
+  ])('keeps source forms for %s', (requirement, cv, left, right) => {
+    render(<CvLinePreview />);
+    type(job(), requirement);
+    type(line(), cv);
+    compare();
+    fireEvent.click(screen.getByText(/Shared terms/));
+    const table = screen.getByRole('table');
+    expect(within(table).getAllByRole('row').map(row =>
+      Array.from(row.children, cell => cell.textContent))).toContainEqual([left, right]);
+  });
   it('explains the shared word forms in the example without upgrading the evidence', () => {
     render(<CvLinePreview />);
     fireEvent.click(screen.getByText('Try an example'));
@@ -34,7 +65,8 @@ describe('local CV excerpt preview', () => {
     compare();
     const details = screen.getByText('Shared terms (1)').closest('details')!;
     fireEvent.click(screen.getByText('Shared terms (1)'));
-    expect(within(details).getByText('sql')).toBeVisible();
+    expect(within(details).getAllByText('SQL')).toHaveLength(2);
+    expect(within(details).getByRole('table')).toBeVisible();
     type(line(), 'Prepared a budget report.');
     expect(screen.queryByText(/Shared terms/)).toBeNull();
     compare();

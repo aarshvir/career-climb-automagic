@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { analyzeCvEvidence } from '@/lib/cv-evidence';
+import { analyzeCvEvidence, previewWording } from '@/lib/cv-evidence';
 import { evidenceStatusLabels } from '@/lib/evidence-labels';
 import { EXAMPLE_AD, EXAMPLE_CV } from '@/lib/cv-check-example';
 
@@ -17,6 +17,7 @@ export default function CvLinePreview() {
   const lineField = useRef<HTMLTextAreaElement>(null);
   const result = useRef<HTMLDivElement>(null);
   const sample = job === exampleJob && line === exampleLine;
+  const pairs = match ? previewWording(match) : [];
   function resetResult() { setError(''); setMatch(undefined); }
   const clearPreview = useCallback(() => {
     setJob(''); setLine(''); setMatch(undefined); setError('');
@@ -66,10 +67,13 @@ export default function CvLinePreview() {
           ? 'Preparing forecast inputs shows how you supported the work. It doesn’t show you led it. Keep “supported” unless you owned the process.'
           : match.explanation}</p>
         <p className="cvl-small">Based only on these excerpts. Check the meaning yourself.</p>
-        {match.matchedTerms.length > 0 && <details>
-          <summary>Shared terms ({match.matchedTerms.length})</summary>
-          <p>{match.matchedTerms.join(', ')}</p>
-          <p className="cvl-small">The check groups related word forms. A shared term alone doesn’t prove experience.</p>
+        {pairs.length > 0 && <details>
+          <summary>Shared terms ({pairs.length})</summary>
+          <table aria-label="Wording compared">
+            <thead><tr><th scope="col">Job</th><th scope="col">CV line</th></tr></thead>
+            <tbody>{pairs.map(pair => <tr key={pair.term}><td>{pair.job}</td><td>{pair.cv}</td></tr>)}</tbody>
+          </table>
+          <p className="cvl-small">The check groups related words, word forms and abbreviations. A shared term alone doesn’t prove experience.</p>
         </details>}
       </div>}
   </section>;
