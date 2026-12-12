@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import CvLinePreview from '@/pages/CvLinePreview';
 import { EXAMPLE_CV } from '@/lib/cv-check-example';
@@ -11,11 +11,48 @@ const type = (element: HTMLElement, value: string) => fireEvent.change(element, 
 const compare = () => fireEvent.click(screen.getByText('Compare wording'));
 
 describe('local CV excerpt preview', () => {
+  it('explains the shared word forms in the example without upgrading the evidence', () => {
+    render(<CvLinePreview />);
+    fireEvent.click(screen.getByText('Try an example'));
+    const terms = screen.getByText('Shared terms (1)').closest('details')!;
+    expect(terms.open).toBe(false);
+    expect(terms.closest('[data-analytics="off"]')).toBeTruthy();
+    fireEvent.click(screen.getByText('Shared terms (1)'));
+    expect(terms.open).toBe(true);
+    expect(within(terms).getByText('forecast')).toBeVisible();
+    expect(terms).toHaveTextContent(/word forms/);
+    expect(terms).not.toHaveTextContent(/\blead\b/);
+    expect(screen.getByRole('group', { name: /Partly covered/ })).toHaveTextContent('Partly covered');
+    fireEvent(window, new Event('pagehide'));
+    expect(screen.queryByText(/Shared terms/)).toBeNull();
+  });
+  it('does not count repeated terms twice and drops them on edit, no evidence or clear', () => {
+    vi.stubGlobal('fetch', vi.fn());
+    render(<CvLinePreview />);
+    type(job(), 'Experience with SQL.');
+    type(line(), 'I use SQL and write SQL queries.');
+    compare();
+    const details = screen.getByText('Shared terms (1)').closest('details')!;
+    fireEvent.click(screen.getByText('Shared terms (1)'));
+    expect(within(details).getByText('sql')).toBeVisible();
+    type(line(), 'Prepared a budget report.');
+    expect(screen.queryByText(/Shared terms/)).toBeNull();
+    compare();
+    expect(screen.getByRole('group')).toHaveTextContent('Not shown in your CV');
+    expect(screen.queryByText(/Shared terms/)).toBeNull();
+    type(line(), 'I use SQL.');
+    compare();
+    expect(screen.getByText('Shared terms (1)').closest('details')!.open).toBe(false);
+    fireEvent.click(screen.getByText('Clear'));
+    expect(screen.queryByText(/Shared terms/)).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
   it('runs the real example on demand and clears both fields', () => {
     render(<CvLinePreview />);
     fireEvent.click(screen.getByText('Try an example'));
-    expect(screen.getByRole('group')).toHaveFocus();
-    expect(screen.getByRole('group')).toHaveTextContent('Fictional example · Partly covered');
+    const result = screen.getByRole('group', { name: 'Fictional example · Partly covered' });
+    expect(result).toHaveFocus();
+    expect(result).toHaveTextContent('Fictional example · Partly covered');
     expect(line()).toHaveValue(EXAMPLE_CV.split('\n')[3]);
     fireEvent.click(screen.getByText('Clear'));
     expect(job()).toHaveFocus();
@@ -30,8 +67,9 @@ describe('local CV excerpt preview', () => {
     type(line(), EXAMPLE_CV.split('\n')[2]);
     expect(screen.queryByText('Try an example')).toBeNull();
     compare();
-    expect(screen.getByRole('group')).toHaveTextContent('Covered');
-    expect(screen.getByRole('group')).not.toHaveTextContent('Fictional example');
+    const result = screen.getByRole('group', { name: 'Covered' });
+    expect(result).toHaveTextContent('Covered');
+    expect(result).not.toHaveTextContent('Fictional example');
     expect(container.querySelector('form')).toBeNull();
     for (const el of container.querySelectorAll('textarea,button,[role=group]')) expect(el.closest('[data-analytics="off"]')).toBeTruthy();
     type(job(), 'Experience with SQL.');

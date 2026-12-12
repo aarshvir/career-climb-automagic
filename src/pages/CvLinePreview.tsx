@@ -66,6 +66,11 @@ export default function CvLinePreview() {
           ? 'Preparing forecast inputs shows how you supported the work. It doesn’t show you led it. Keep “supported” unless you owned the process.'
           : match.explanation}</p>
         <p className="cvl-small">Based only on these excerpts. Check the meaning yourself.</p>
+        {match.matchedTerms.length > 0 && <details>
+          <summary>Shared terms ({match.matchedTerms.length})</summary>
+          <p>{match.matchedTerms.join(', ')}</p>
+          <p className="cvl-small">The check groups related word forms. A shared term alone doesn’t prove experience.</p>
+        </details>}
       </div>}
   </section>;
 }
