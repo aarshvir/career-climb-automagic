@@ -1,0 +1,33 @@
+<!doctype html>
+<!-- Render offline at 1200 x 630 with device scale 1 after fonts load. Save as public/og-cv-check.png.
+     Fictional example verified against the public comparison. Other routes use social-preview.html. -->
+<html lang="en"><head>
+<meta charset="utf-8"><title>Jobvance CV Check share card</title>
+<style>
+@font-face{font-family:Geist;src:url('../public/fonts/Geist-latin-wght.woff2') format('woff2');font-weight:100 900}
+@font-face{font-family:Manrope;src:url('../public/fonts/Manrope-Bold.woff2') format('woff2');font-weight:700}
+*{box-sizing:border-box;margin:0}
+body{width:1200px;height:630px;overflow:hidden;background:#eff5ed;font-family:Geist,sans-serif;color:#11271d;display:grid;grid-template-columns:1fr 540px;gap:32px;padding:52px}
+.brand{display:flex;align-items:center;font:700 48px/1 Manrope;letter-spacing:-.04em;gap:14px}
+.brand img{height:60px;width:60px}
+.brand b{color:#215C43}
+h1{font-size:78px;font-weight:595;line-height:1.03;letter-spacing:-.048em;margin:68px 0 48px}
+.lead{font-size:36px;line-height:1.18;letter-spacing:-.024em;color:#215c43;font-weight:520}
+article{background:#fff;border:2px solid #d0e0d5;border-radius:32px;overflow:hidden;display:flex;flex-direction:column}
+header{color:#456252;font-size:27px;font-weight:480;padding:26px 36px;background:#f8faf8;border-bottom:2px solid #d9e5db}
+dl{padding:0 36px;flex:1}
+dt{font-size:30px;color:#446252;line-height:1.1;letter-spacing:-.013em;font-weight:520;margin:31px 0 13px}
+dd{font-size:39px;line-height:1.2;letter-spacing:-.036em;font-weight:540;white-space:nowrap}
+dd:nth-child(2){padding-bottom:35px;border-bottom:2px solid #d9e5db}
+strong{font-weight:690;text-decoration:underline;text-underline-offset:7px;text-decoration-thickness:4px;text-decoration-color:#73a083}
+footer{font-size:38px;font-weight:560;letter-spacing:-.02em;color:#fff;display:flex;align-items:center;gap:18px;background:#174732;padding:31px 36px}
+footer span{display:block;width:26px;height:26px;border:3px solid #dbf471;border-radius:50%;background:linear-gradient(90deg,#dbf471 50%,transparent 50%)}
+</style></head>
+<body>
+<main><div class="brand"><img src="../public/icon-192.png" alt=""><span>jobvance<b>.</b></span></div>
+<h1>Check one<br>CV line against<br>a job ad.</h1>
+<p class="lead">Free preview<br>before you sign up</p></main>
+<article><header>Fictional example</header>
+<dl><dt>Job ad</dt><dd><strong>Lead</strong> weekly sales calls.</dd><dt>CV line</dt><dd><strong>Joined</strong> weekly sales calls.</dd></dl>
+<footer><span></span>Partly covered</footer></article>
+</body></html>

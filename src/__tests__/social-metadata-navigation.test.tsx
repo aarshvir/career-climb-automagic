@@ -6,6 +6,7 @@ import fallbackHtml from '../../index.html?raw';
 import SiteShareMetadata from '../components/SiteShareMetadata';
 import { SeoHead } from '../components/SEOHead';
 import ProductPage from '../pages/ProductPage';
+import CvCheckLanding from '../pages/CvCheckLanding';
 import HelpCenter from '../pages/HelpCenter';
 import LoopOnboarding from '../pages/LoopOnboarding';
 import { staticPageMeta } from '../lib/public-site-meta';
@@ -24,7 +25,8 @@ function content(key:string) {
   return matches[0].getAttribute('content');
 }
 function tree(path='/') {
-  return <HelmetProvider><MemoryRouter initialEntries={[path]}><SiteShareMetadata/><nav><Link to="/">Test home</Link><Link to="/help">Test help</Link><Link to="/onboarding">Test setup</Link><Link to="/custom-preview">Test custom</Link></nav><Routes>
+  return <HelmetProvider><MemoryRouter initialEntries={[path]}><SiteShareMetadata/><nav><Link to="/">Test home</Link><Link to="/help">Test help</Link><Link to="/onboarding">Test setup</Link><Link to="/custom-preview">Test custom</Link><Link to="/cv-check">Test CV check</Link></nav><Routes>
+    <Route path="/cv-check" element={<CvCheckLanding/>}/>
     <Route path="/" element={<ProductPage kind="home"/>}/><Route path="/help" element={<HelpCenter/>}/><Route path="/onboarding" element={<LoopOnboarding/>}/>
     <Route path="/custom-preview" element={<SeoHead title="Custom article" description="An article-specific description." ogImage="https://jobvance.io/custom-preview.png"/>}/>
   </Routes></MemoryRouter></HelmetProvider>;
@@ -35,6 +37,23 @@ beforeEach(()=>{
 });
 afterEach(async()=>{cleanup();clearTrackingDraftMemory();await new Promise(resolve=>setTimeout(resolve,30));document.head.innerHTML=originalHead;});
 describe('real Helmet ownership during client mount and navigation',()=>{
+  it('uses the CV Check card on a directory arrival and restores the default when leaving',async()=>{
+    render(tree('/cv-check?ref=curlship'));
+    async function checkCard(){
+      await waitFor(()=>expect(content('og:title')).toBe(staticPageMeta('/cv-check')!.title));
+      for(const prefix of ['og','twitter']){
+        expect(content(prefix+':image')).toBe('https://jobvance.io/og-cv-check.png');
+        expect(content(prefix+':image:alt')).toMatch(/Lead weekly sales calls.*Joined weekly sales calls.*Partly covered/);
+      }
+    }
+    await checkCard();
+    fireEvent.click(screen.getByRole('link',{name:'Test home'}));
+    await waitFor(()=>expect(content('og:title')).toBe(staticPageMeta('/')!.title));
+    for(const key of ['og:image','twitter:image'])expect(content(key)).toBe(image);
+    for(const key of ['og:image:alt','twitter:image:alt'])expect(content(key)).toContain('create your account');
+    fireEvent.click(screen.getByRole('link',{name:'Test CV check'}));
+    await checkCard();
+  });
   it('replaces the static fallback and retains exactly one share image on public and title-only account routes',async()=>{
     render(tree());
     await waitFor(()=>expect(content('og:title')).toBe(staticPageMeta('/')!.title));

@@ -21,10 +21,11 @@ function meta(html, key) {
   assert.ok(found[0][0].includes('data-rh="true"'), `${key} must be client-managed to avoid duplicate route metadata.`);
   return found[0][2];
 }
-function verify(html, title) {
+function verify(html, title, path) {
+  const cvCheck = path === '/cv-check';
   for (const key of ['og:title', 'twitter:title']) assert.equal(meta(html, key), escape(title));
-  for (const key of ['og:image', 'twitter:image']) assert.equal(meta(html, key), imageUrl);
-  for (const key of ['og:image:alt', 'twitter:image:alt']) assert.match(meta(html, key), /create your account/);
+  for (const key of ['og:image', 'twitter:image']) assert.equal(meta(html, key), cvCheck ? 'https://jobvance.io/og-cv-check.png' : imageUrl);
+  for (const key of ['og:image:alt', 'twitter:image:alt']) assert.match(meta(html, key), cvCheck ? /Fictional.*Lead weekly sales calls.*Joined weekly sales calls.*Partly covered/ : /create your account/);
   for (const key of ['og:description', 'twitter:description']) {
     assert.ok(meta(html, key).length > 20);
     assert.doesNotMatch(meta(html, key), /no account needed|guest access|free beta/i);
@@ -35,7 +36,7 @@ for (const page of manifest.pages) {
   const response = await worker.fetch(new Request(`https://jobvance.io${page.path}`));
   assert.equal(response.status, 200);
   const html = await response.text();
-  verify(html, page.title);
+  verify(html, page.title, page.path);
   if (page.path === '/cv-check') {
     const description = meta(html, 'description');
     assert.match(description, /one CV line.*before signing up/i);
@@ -53,9 +54,14 @@ assert.equal(onboarding.status, 200);
 const onboardingHtml = await onboarding.text();
 verify(onboardingHtml, 'Jobvance — automate your job search');
 assert.match(meta(onboardingHtml, 'og:description'), /^Choose your roles and locations once\. Automated Job Loop/);
-for (const path of [imagePath, '/og-jobvance.png']) {
+const preview = await readFile(resolve(root, 'public/og-cv-check.png'));
+assert.equal(preview.subarray(0,8).toString('hex'), '89504e470d0a1a0a');
+assert.equal(preview.readUInt32BE(16),1200);
+assert.equal(preview.readUInt32BE(20),630);
+assert.ok(!image.equals(preview), 'CV Check needs distinct artwork.');
+for (const path of [imagePath, '/og-jobvance.png', '/og-cv-check.png']) {
   const response = await worker.fetch(new Request(`https://jobvance.io${path}`));
   assert.equal(response.status, 200); assert.match(response.headers.get('Content-Type'), /^image\/png/);
-  assert.ok(image.equals(Buffer.from(await response.arrayBuffer())), 'Worker must serve exact corrected PNG bytes.');
+  assert.ok((path === '/og-cv-check.png' ? preview : image).equals(Buffer.from(await response.arrayBuffer())), 'Worker must serve exact corrected PNG bytes.');
 }
-console.log(JSON.stringify({ result: 'passed', publicPageMetadata: manifest.pages.length, onboardingFallback: true, pngRoutes: 2, dimensions: [1200, 630], bytes: image.length, sha256: createHash('sha256').update(image).digest('hex') }));
+console.log(JSON.stringify({ result: 'passed', publicPageMetadata: manifest.pages.length, onboardingFallback: true, pngRoutes: 3, previewSha256: createHash('sha256').update(preview).digest('hex'), dimensions: [1200, 630], bytes: image.length, sha256: createHash('sha256').update(image).digest('hex') }));
